@@ -150,15 +150,6 @@ bash tools/device-check.sh <serial>
 
 ---
 
-## 不做什么
-
-- ❌ 不逆向厂商私有协议
-- ❌ 不依赖 LSPosed / Vector 钩子
-- ❌ 不修改手机系统分区（只 Magisk overlay）
-- ❌ 不追求「像原厂一样完美」—— 先做到可用，再谈体验
-
----
-
 ## 许可
 
 内部项目，暂不对外发布。
