@@ -173,10 +173,10 @@ object Cshr {
         var end = -1
         var i = 0
         while (i + 2 < n) {
-            val sc = if (annexb[i].toInt() == 0 && annexb[i + 1].toInt() == 0) {
+            val sc = if (frame[i].toInt() == 0 && frame[i + 1].toInt() == 0) {
                 when {
-                    annexb[i + 2].toInt() == 1 -> 3
-                    i + 3 < n && annexb[i + 2].toInt() == 0 && annexb[i + 3].toInt() == 1 -> 4
+                    frame[i + 2].toInt() == 1 -> 3
+                    i + 3 < n && frame[i + 2].toInt() == 0 && frame[i + 3].toInt() == 1 -> 4
                     else -> 0
                 }
             } else 0
@@ -184,7 +184,7 @@ object Cshr {
             if (sc > 0) {
                 val hdrOff = i + sc
                 if (hdrOff < n) {
-                    val t = nalType(annexb[hdrOff].toInt() and 0xFF, codec)
+                    val t = nalType(frame[hdrOff].toInt() and 0xFF, codec)
                     val isParam = if (codec == CODEC_H265) (t == 32 || t == 33 || t == 34) else (t == 7 || t == 8)
                     if (isParam && begin < 0) begin = i
                     if (!isParam && begin >= 0 && end < 0) {
