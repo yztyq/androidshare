@@ -124,17 +124,25 @@ python make_vectors.py
 
 三条取素材的路：
 
-### 路 1：设备自环（推荐，最省事）
+### 路 1：设备自环（已实现，见 `app/display-demo/`）
 
-在平板上**同一个进程里**用 `MediaCodec` 的编码器编一段测试画面（比如滚动色块），
-把输出的 H.264 按 CSHR 规则切成分片，再喂给 `DisplayShareView` 的解码器。
+在平板上**同一个进程里**用 `MediaCodec` 的编码器编一段测试画面（彩色竖条纹 +
+滚动亮线），把输出的 H.264 按 CSHR 规则切成分片，再喂给 `DisplayShareView` 的解码器。
+
+```bash
+gradle :app:display-demo:installDebug
+adb logcat -s AndroidShareLoop:D AndroidShare:I
+```
 
 好处：
 
 - 不需要 PC 工具链，不需要 ffmpeg，不需要先有手机侧采集代码
-- 一次验证全链：编解码配置协商 → 分片 → 重组 → Surface 直出
-- 还能顺带量出「编码 + 解码 + 上屏」的本机耗时基线，以后有了真链路，
+- 一次验证全链：编码配置 → 分片 → 重组 → Surface 直出
+- 队列满时故意丢片，顺带验了「丢片 → 请求 IDR → 恢复」这条自愈路径
+- 还能量出「编码 + 解码 + 上屏」的本机耗时基线，以后有了真链路，
   多出来的部分就是网络与手机侧的开销
+
+细节与黑屏排查见 [../app/display-demo/README.md](../app/display-demo/README.md)。
 
 ### 路 2：等手机侧采集端
 
@@ -151,27 +159,36 @@ ffmpeg -i input.mp4 -c:v libx264 -profile:v baseline -level 3.1 \
 ```
 
 这条路能验证解码，但**验不到编码端**，而且素材是 8 位 420 的常规码流，
-与实际采集参数（分辨率、码率、GOP）对不上。
+与实际采集参数（分辨率、码率、GOP）对不上。有了路 1 之后这条路的价值主要是
+「拿真实世界的码流压一压解码器」。
 
 ---
 
-## 5. 真机验证步骤（按路 1 走）
+## 5. 真机验证步骤
 
-1. 建一个最小 app 模块（`com.android.application`），依赖 `:core:kotlin`
-2. 一个 Activity，布局只放 `DisplayShareView` 占满屏
-3. 写 `LoopbackSource`：`MediaCodec` 编码器 → Surface 画渐变方块 → 取出 H.264 →
-   `Cshr` 切分片 → `view.pushFrame(payload)`
-4. `adb install -r`，跑起来看画面
-5. `adb logcat -s AndroidShare:D MediaCodec:D` 看首帧与错误码
+`app/display-demo` 已经把模块、Activity、`LoopbackSource`（编码器 + YUV 画面生成 +
+分片 + 队列 + 解码消费线程）写好了，只剩编译和装：
+
+```bash
+gradle :app:display-demo:installDebug
+adb shell am start -n com.androidshare.demo/.MainActivity
+adb logcat -s AndroidShareLoop:D AndroidShare:I
+
+# 出问题时加开编解码器日志
+adb logcat -s AndroidCodec:D MediaCodec:D CCodec:D
+```
 
 判据：
 
 | 项 | 目标 |
 |---|---|
-| 首帧出图 | 编码器吐出第一个 IDR 后 300 ms 内 |
+| 首帧出图 | 日志出现第一条 `IDR` 后 300 ms 内 |
 | 连续 30 s | 无花屏、无 `ERROR_MALFORMED`、无解码器重建 |
 | 触摸回流 | `onInput` 回调的坐标与屏幕触摸一致（归一化后误差 ≤ 1/65535） |
+| 丢片自愈 | 人为把 `queueDepth` 调到 2，画面短暂花掉后应自行恢复（说明 KEYFRAME_REQ 走通了） |
 | 本机耗时基线 | 编码 + 解码 + 上屏 记录实测值，作为以后真链路的对照 |
+
+黑屏的现象-原因对照表在 [../app/display-demo/README.md](../app/display-demo/README.md)。
 
 ---
 

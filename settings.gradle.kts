@@ -18,3 +18,6 @@ rootProject.name = "androidshare"
 
 // 目前只有投屏这一块是 Kotlin 模块；HAL / transport / phone-app 后续按需加进来
 include(":core:kotlin")
+
+// 设备自环演示：不需要手机、不需要传输层，本机验证「编码→分片→重组→解码→上屏」
+include(":app:display-demo")

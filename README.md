@@ -105,6 +105,8 @@ androidshare/
 │   ├── cpp/            共用：帧编解码、加密（HAL 和 transport 用）
 │   └── kotlin/         共用：同上（手机侧 App 用）；含投屏解码与输入回流
 │                       └── src/test/resources/vectors.json  与 Python 对拍的测试向量
+├── app/
+│   └── display-demo/   投屏自环演示：本机验证 编码→分片→重组→解码→上屏
 ├── hal/
 │   ├── template-hidl/  radio HAL 骨架 + 方法矩阵（HIDL 版，可直接移植）
 │   └── mtk-hidl/       MTK 具体实现（第一台设备目标）
@@ -177,10 +179,14 @@ python make_vectors.py
 ```bash
 ./gradlew :core:kotlin:testDebugUnitTest    # 跑与 Python 的对拍，不需要真机
 ./gradlew :core:kotlin:assembleDebug
+
+./gradlew :app:display-demo:installDebug    # 装到平板上看投屏自环出图
 ```
 
 `core/kotlin/src/test/resources/vectors.json` 里的期望值是 Python 版实跑录下来的，
-所以这个单测通过 = 两份实现逐字节一致。详见 [docs/09-build.md](docs/09-build.md)。
+所以这个单测通过 = 两份实现逐字节一致。`app/display-demo` 是投屏的自环演示——
+不需要手机、不需要网络，设备自己编码再自己解码上屏。详见
+[docs/09-build.md](docs/09-build.md) 与 [app/display-demo/README.md](app/display-demo/README.md)。
 
 ---
 

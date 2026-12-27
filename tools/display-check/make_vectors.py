@@ -166,6 +166,9 @@ def build_proto_cases() -> dict:
     sample = SPS + PPS + idr(120)
     csd = cshr.extract_csd(sample)
 
+    # 切片：采集端切、平板端拼，两端必须切得一模一样
+    split_frags = cshr.split_frame(12_345, 9, SPS + PPS + idr(1000), max_frag=SPLIT)
+
     return {
         "videoConfig": dict(
             hex=cfg.hex(),
@@ -182,6 +185,14 @@ def build_proto_cases() -> dict:
             expectHex=csd.hex(),
             expectSha256=hashlib.sha256(csd).hexdigest(),
             expectLen=len(csd),
+        ),
+        "split": dict(
+            ptsUs=12_345,
+            frameSeq=9,
+            maxFrag=SPLIT,
+            nalHex=(SPS + PPS + idr(1000)).hex(),
+            fragHex=[f.hex() for f in split_frags],
+            fragSha256=[hashlib.sha256(f).hexdigest() for f in split_frags],
         ),
         "maxFrag": cshr.MAX_FRAG,
         "frameHeaderSize": cshr._FRAME.size,

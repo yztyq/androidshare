@@ -109,6 +109,7 @@ python make_vectors.py      # 会重写 core/kotlin/src/test/resources/vectors.j
 
 1. 在装了 Android Studio 的机器上跑 `:core:kotlin:testDebugUnitTest`，
    把 `VectorTest` 一次跑过（向量已就绪，理论上应零修改通过）
-2. 写一个最小 demo Activity：`SurfaceView` 里放 `DisplayShareView`，
-   用 `sample.cshr` 或直接读 `vectors.json` 里的帧回放出图
-3. 上 TB375FC 真机，验 Surface 出图、触摸回流
+2. 装 `app/display-demo` 上真机，看投屏自环出图（不需要手机、不需要网络，
+   设备自己编码再自己解码）；黑屏排查表在该模块的 README 里
+3. 真机出图后，把 `LoopbackSource` 换成真正的采集源（先 MediaProjection
+   降级路径，再 SurfaceControl 主路径），投屏这条链就完整了

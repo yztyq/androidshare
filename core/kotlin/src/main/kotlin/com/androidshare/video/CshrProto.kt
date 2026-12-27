@@ -83,6 +83,50 @@ object Cshr {
         return b.array()
     }
 
+    /** 拼一片 VIDEO_FRAME 载荷（24 字节头 + NAL 分片）。 */
+    fun encodeVideoFrame(
+        ptsUs: Long,
+        frameSeq: Int,
+        fragIndex: Int,
+        fragCount: Int,
+        nal: ByteArray,
+    ): ByteArray {
+        require(nal.size <= MAX_FRAG) { "单片 ${nal.size} 字节超过上限 $MAX_FRAG" }
+        val b = ByteBuffer.allocate(FRAME_HEADER_SIZE + nal.size).order(ByteOrder.LITTLE_ENDIAN)
+        b.putLong(ptsUs)
+        b.putInt(frameSeq)
+        b.putInt(fragIndex)
+        b.putInt(fragCount)
+        b.putInt(nal.size)
+        b.put(nal)
+        return b.array()
+    }
+
+    /**
+     * 把一整帧切成若干 VIDEO_FRAME 载荷，对应 Python 侧 `cshr.split_frame`。
+     *
+     * 采集端（手机侧）与自环 demo 都走这里，切片规则必须与 Python 一致，
+     * 否则两端重组结果对不上。
+     */
+    fun splitFrame(
+        ptsUs: Long,
+        frameSeq: Int,
+        nal: ByteArray,
+        maxFrag: Int = MAX_FRAG,
+    ): List<ByteArray> {
+        require(nal.isNotEmpty()) { "空帧" }
+        require(maxFrag in 1..MAX_FRAG) { "maxFrag 必须在 1..$MAX_FRAG" }
+
+        val count = (nal.size + maxFrag - 1) / maxFrag
+        val out = ArrayList<ByteArray>(count)
+        for (i in 0 until count) {
+            val from = i * maxFrag
+            val to = minOf(from + maxFrag, nal.size)
+            out.add(encodeVideoFrame(ptsUs, frameSeq, i, count, nal.copyOfRange(from, to)))
+        }
+        return out
+    }
+
     // ------------------------------------------------------------ NAL 判断
 
     /** 遍历 Annex-B 里的 NAL 头字节。返回 nalType 与起始偏移。 */

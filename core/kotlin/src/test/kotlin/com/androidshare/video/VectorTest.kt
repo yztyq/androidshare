@@ -113,6 +113,37 @@ class VectorTest {
         assertArrayEquals(hex(p.getString("expectHex")), got)
     }
 
+    @Test
+    fun splitFrameMatchesPython() {
+        val p = root.getJSONObject("proto").getJSONObject("split")
+        val nal = hex(p.getString("nalHex"))
+        val want = p.getJSONArray("fragHex")
+        val wantSha = p.getJSONArray("fragSha256")
+
+        val got = Cshr.splitFrame(
+            ptsUs = p.getLong("ptsUs"),
+            frameSeq = p.getInt("frameSeq"),
+            nal = nal,
+            maxFrag = p.getInt("maxFrag"),
+        )
+
+        assertEquals("分片数", want.length(), got.size)
+        for (i in got.indices) {
+            assertEquals("第 $i 片", wantSha.getString(i), sha256(got[i]))
+            assertArrayEquals("第 $i 片字节", hex(want.getString(i)), got[i])
+        }
+
+        // 拼回去必须还原原始帧
+        val joined = ByteArray(got.sumOf { it.size - Cshr.FRAME_HEADER_SIZE })
+        var at = 0
+        for (f in got) {
+            val len = f.size - Cshr.FRAME_HEADER_SIZE
+            System.arraycopy(f, Cshr.FRAME_HEADER_SIZE, joined, at, len)
+            at += len
+        }
+        assertArrayEquals("拼回原帧", nal, joined)
+    }
+
     // ------------------------------------------------------------ 重组器
 
     @Test
