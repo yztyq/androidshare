@@ -1,0 +1,185 @@
+# 07 · 投屏（屏幕共享）
+
+本文只解决一件事：**把手机屏幕画面送进平板，并且能在平板上操作手机。**
+
+不解决：投到电视（那是 Miracast sink，见文末「不做的事」）、媒体投放（Google Cast，协议私有且需 Google 注册 app ID）。
+
+## 1. 两条采集路径
+
+同一套协议、同一套平板侧解码，只在手机侧采集端分叉：
+
+| | A · MediaProjection | B · SurfaceControl（shell） |
+|---|---|---|
+| 抓屏入口 | 公开 API | hidden API `SurfaceControl.createDisplay` + `DisplayManager` |
+| 运行身份 | 普通 App / priv-app | **shell uid**（`app_process` 启动） |
+| 用户授权 | **每次投屏都要点「允许」** | 无弹窗 |
+| 前提 | 无 | root / Magisk |
+| 适配风险 | 低 | 高，hidden API 随版本变动 |
+| 音频 | `AudioPlaybackCapture` 可采 | 同样可采 |
+
+**默认走 B，A 作为无 root 用户的降级路径。** 理由在第 4 节。
+
+## 2. MediaProjection 路径
+
+### 2.1 时序（Android 14+ 必读）
+
+```
+起前台服务（type = mediaProjection）
+    ↓  必须先起服务，否则 getMediaProjection 抛异常
+createScreenCaptureIntent() → 用户点「允许」
+    ↓
+getMediaProjection(resultCode, data)
+    ↓
+MediaCodec 配置好 → createInputSurface()
+    ↓
+createVirtualDisplay(..., inputSurface, ...)
+    ↓  SurfaceFlinger 合成结果直接写进编码器输入缓冲，零拷贝
+drain 编码输出 → CSHR VIDEO_FRAME
+```
+
+Manifest 必须声明：
+
+```xml
+<service
+    android:name=".CaptureService"
+    android:foregroundServiceType="mediaProjection"
+    android:exported="false"/>
+```
+
+并申请 `FOREGROUND_SERVICE_MEDIA_PROJECTION`。
+
+### 2.2 三条硬约束
+
+1. **授权 token 一次性。** `onStop` 之后必须重新申请，没有「记住选择」的选项。这就是每次都要弹窗的根本原因。
+2. **`CAPTURE_VIDEO_OUTPUT` 拿不到。** 它是纯 `signature` 级，`signature|privileged` 是另一回事，priv-app 白名单对它无效。所以 Magisk 装了 priv-app 也免不了弹窗。
+3. **不能自动续期。** 用户点掉对话框、切后台被杀、屏幕旋转导致 display 重建，都要重新走一遍授权。
+
+结论：**只要有用户交互门槛，就不适合做默认路径。**
+
+### 2.3 典型实现片段
+
+```java
+MediaFormat fmt = MediaFormat.createVideoFormat("video/avc", w, h);
+fmt.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
+fmt.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
+fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, gopSec);
+fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT,
+        MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+fmt.setInteger(MediaFormat.KEY_BITRATE_MODE,
+        MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR);
+// API 30+，部分编码器支持，能明显降延迟
+fmt.setInteger(MediaFormat.KEY_LATENCY, 0);
+
+MediaCodec enc = MediaCodec.createEncoderByType("video/avc");
+enc.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+Surface input = enc.createInputSurface();
+enc.start();
+
+mp.createVirtualDisplay("as", w, h, dpi,
+        DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+        input, null, handler);
+```
+
+## 3. SurfaceControl 路径（默认）
+
+scrcpy 的做法可以整体借用，关键只有三点：
+
+1. 以 shell 身份 `app_process` 起进程（Magisk 的 `service.sh` 里拉起）
+2. 用 `SurfaceControl` + `DisplayManager` 建虚拟 display，绕过 `MediaProjectionManagerService` 的授权流程
+3. 编码输出写 socket
+
+我们的改动：**把它的 `localabstract` socket 换成 CSHR 的 `VIDEO_FRAME`**。其余（编码参数、帧头、关键帧请求）逻辑基本可以照搬。
+
+代价：hidden API 在 Android 16 上有变动，需要按版本适配。建议先在一台机器上跑通，再谈兼容。
+
+## 4. 为什么 B 优先
+
+| 维度 | A | B |
+|---|---|---|
+| 首次使用成本 | 点一次「允许」 | 装 Magisk 模块 |
+| 每次使用成本 | **每次都要点** | 零 |
+| 稳定性 | 高 | 中（hidden API 变动） |
+| 受众 | 所有人 | 只有 root 用户 |
+
+我们的两端都在自己控制下（TB375FC 和手机都已有 Magisk 固化经验），所以 B 的成本对当前用户为零。而 A 的「每次都点」在真实使用里会让人放弃这个功能。
+
+**因此：B 是主路径，A 是给无 root 用户的「功能不缺失但体验打折」版本。**
+
+## 5. 编码参数
+
+| 项 | 1080p | 720p |
+|---|---|---|
+| 分辨率 | 1920×1080 | 1280×720 |
+| 码率 | 6 Mbps CBR | 3 Mbps CBR |
+| 帧率 | 30 | 30 |
+| I 帧间隔 | 1 s | 1 s |
+| profile | baseline（兼容优先） | baseline |
+| 色域 | Surface 输入，无需指定 | 同 |
+
+取值原则：局域网带宽不缺，缺的是**延迟抖动**，所以用 CBR 而不是 VBR，GOP 短一些让丢帧恢复快。
+
+## 6. 平板侧解码
+
+```kotlin
+val dec = MediaCodec.createDecoderByType("video/avc")
+dec.configure(format, surfaceView.holder.surface, null, 0)
+dec.start()
+// 每收齐一整帧 → queueInputBuffer 一次
+```
+
+要点：
+
+- **必须输出到 Surface**，不要用 ByteBuffer 输出再画 Canvas，那条路会多一次拷贝且掉帧
+- 一帧必须收齐 `fragCount` 个分片才入队，`fragIndex` 跳号就整帧丢弃并发 `KEYFRAME_REQ`
+- 解码器出错（`MEDIA_CODEC_ERROR`）后不能重配同一个实例，要 `release` 重建
+
+## 7. 输入回流
+
+平板 → `INPUT`（归一化坐标）→ 手机 `InputManager.injectInputEvent`。
+
+权限 `INJECT_EVENTS` 是 `signature|privileged`，**priv-app + `privapp-permissions` 白名单可以拿到**——这点和投屏采集相反，采集免不了弹窗，注入反而能免。
+
+坐标用归一化 0～65535：平板渲染尺寸与手机采集尺寸经常不等，归一化后手机侧只除一次，不会因为旋转、分辨率切换而错位。
+
+## 8. 延迟预算（局域网 5GHz，1080p30）
+
+| 环节 | 典型 | 上限 |
+|---|---|---|
+| 屏幕合成 → 编码器输入 | 8～16 ms | 33 ms |
+| H.264 硬编 | 10～20 ms | 40 ms |
+| 网络单程 | 3～10 ms | 30 ms |
+| 解码 | 8～16 ms | 40 ms |
+| 上屏 | 8～16 ms | 33 ms |
+| **合计** | **37～78 ms** | ~180 ms |
+
+超过 150 ms 时人开始能感觉到「拖影」，超过 250 ms 会觉得「点不准」。所以码率和 GOP 要服从延迟，不要一味追画质。
+
+## 9. 验收项
+
+1. 平板能看到手机桌面，画面无花屏、无绿边
+2. 平板触摸能操作手机，点击位置与视觉位置偏差 < 4 px
+3. 1080p30 连续 10 分钟，延迟不累积增长
+4. 手机横竖屏切换后 3 秒内恢复画面
+5. 拔网线重连后，3 秒内自动请求 IDR 并恢复
+6. 手机锁屏 / 解锁后画面能继续（A 路径需要重新授权，要在 UI 上明确提示）
+
+## 10. 工作量
+
+| 任务 | 人日 | 依赖 |
+|---|---|---|
+| 平板侧解码 + 渲染闭环 | 4 | 无（可先做，能单测） |
+| `VIDEO_CONFIG` / `VIDEO_FRAME` 分片收发 | 2 | 传输层 |
+| 手机侧 A 路径（MediaProjection） | 3 | 无 |
+| 手机侧 B 路径（SurfaceControl） | 3 | Magisk 模块 |
+| 输入回流 | 2 | priv-app 白名单 |
+| 合计 | **约 2 周** | — |
+
+**先做平板侧解码闭环**：它不依赖任何权限、不依赖手机端，可以用一段录好的 H.264 喂进去验证。这一步通了，整条链就打通了一半。
+
+## 11. 不做的事
+
+| 项 | 原因 |
+|---|---|
+| Miracast sink | 手机是 source 端现成的，但平板要自己做 sink（AOSP 源码停在 4.2.2 并被删）；且 Wi-Fi Direct 会独占无线通道，与我们的 TCP 通路互斥 |
+| Google Cast | 协议实现虽有开源（Chromium `libcast`），但手机侧入口依赖 GMS（国行没有），且屏幕镜像的 Remote Display 已被 Google 废弃 |
+| 音频回传（首版） | `AudioPlaybackCapture` 只能采「允许被捕获」的音频，系统级音频要 `CAPTURE_AUDIO_OUTPUT`（纯 signature）。首版只做画面 |

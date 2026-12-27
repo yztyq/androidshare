@@ -36,6 +36,10 @@
 | `0x21` | `AUDIO` | 双向 | 通话音频帧（L3） |
 | `0x30` | `HEARTBEAT` | 双向 | 心跳 |
 | `0x31` | `HEARTBEAT_ACK` | 双向 | 心跳应答 |
+| `0x40` | `VIDEO_CONFIG` | 双向 | 投屏参数协商 |
+| `0x41` | `VIDEO_FRAME` | 手机→平板 | 编码帧分片 |
+| `0x42` | `INPUT` | 平板→手机 | 触摸 / 按键 / 滚轮回流 |
+| `0x43` | `KEYFRAME_REQ` | 平板→手机 | 请求立即出 IDR |
 | `0x7F` | `ERROR` | 双向 | 协议级错误 |
 
 ## 3. 握手
@@ -110,9 +114,68 @@ RIL_IND payload:
 
 **关键约束**：`parcelBytes` 必须原样透传，不做字段级解析。这样平板侧不需要理解 RIL 语义，手机侧只需要按 `requestCode` 分发。
 
-## 6. 数据隧道
+## 6. 载荷格式
+
+### 6.1 数据隧道
 
 `DATA` 载荷即原始 IP 包，不做额外封装。MTU 由 `setupDataCall` 协商（默认 1400）。
+
+### 6.2 视频通道
+
+`VIDEO_CONFIG`（协商，两端各发一次，取交集）：
+
+```
+偏移  长度  字段        说明
+0     4    width       编码宽
+4     4    height      编码高
+8     4    bitrate     目标码率 bps
+12    4    fps         帧率
+16    4    gopFrames   I 帧间隔（帧数）
+20    1    codec       0x01 = H.264，0x02 = H.265
+21    1    profile     0x42 = baseline，0x4D = main，0x64 = high
+22    2    reserved
+```
+
+`VIDEO_FRAME`（手机→平板，一帧拆多片）：
+
+```
+偏移  长度  字段        说明
+0     8    ptsUs       采集时间戳（微秒，单调）
+8     4    frameSeq    帧序号，单调递增
+12    4    fragIndex   本帧分片下标，从 0 开始
+16    4    fragCount   本帧总分片数
+20    4    fragLen     本分片字节数
+24    N    nalBytes    Annex-B 字节流片段
+```
+
+约束：
+
+- 单片载荷 ≤ **60 KiB**，避免大包堵塞同一 TCP 连接上的信令
+- **一帧必须收齐全部分片才送解码器**，`fragIndex` 不连续即整帧丢弃
+- `fragIndex == 0` 的片必须以 SPS/PPS（或 IDR）开始，解码器可直接从这一帧起播
+- 丢帧后平板侧发 `KEYFRAME_REQ`，手机侧立即编一个 IDR，不等待下一个 GOP
+
+`KEYFRAME_REQ` 载荷 4 字节：`requestSeq`（用于去重，避免连续丢帧时反复请求）。
+
+### 6.3 输入回流
+
+`INPUT`（平板→手机）：
+
+```
+偏移  长度  字段        说明
+0     1    action      0x01 DOWN / 0x02 UP / 0x03 MOVE / 0x04 CANCEL / 0x10 KEY
+1     1    pointerId    多指时区分
+2     2    reserved
+4     4    x           归一化 0～65535（非像素，跨分辨率不失效）
+8     4    y           归一化 0～65535
+12    4    keyCode     action = KEY 时有效，其余填 0
+16    4    reserved
+```
+
+归一化坐标而不是像素：平板渲染尺寸与手机采集尺寸往往不同，像素坐标需要两端各算一次缩放，归一化后手机侧只除一次。
+
+手机侧注入需要 `INJECT_EVENTS`（`signature|privileged`，priv-app 可拿），见 `07-display-share.md`。
+
 
 ## 7. 心跳与超时
 

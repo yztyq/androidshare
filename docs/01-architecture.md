@@ -133,3 +133,19 @@ IDLE ──发现──→ FOUND ──配对──→ PAIRED ──握手──
 ```
 
 任何异常最终都回落到 `IDLE` 并重试，**不得让 HAL 阻塞**（否则 `Phone` 初始化超时、拖慢开机）。
+
+## 8. 第五条能力：投屏
+
+投屏**不经过 HAL**——它和 Telephony 没有交集，只是在同一条传输上跑另几类消息。
+
+| 段 | 手机侧 | 平板侧 |
+|---|---|---|
+| 采集 | `MediaProjection`（需授权）或 `SurfaceControl`（shell 身份，免授权） | — |
+| 编码 | `MediaCodec` 硬编 H.264，Surface 输入零拷贝 | — |
+| 传输 | `CSHR VIDEO_FRAME` 分片 | 同左 |
+| 解码 | — | `MediaCodec` 解码直出 `SurfaceView` |
+| 输入 | `InputManager.injectInputEvent`（需 `INJECT_EVENTS`） | 触摸/按键采集，`CSHR INPUT` 归一化坐标 |
+
+两条采集路径共用同一套协议与解码端，只换采集实现。默认走 shell 路径（免弹窗），`MediaProjection` 作为无 root 用户的降级。
+
+细节、时序、参数与验收项见 `07-display-share.md`；载荷格式见 `02-protocol.md` §6.2 / §6.3。

@@ -1,6 +1,6 @@
 # 安卓互联（AndroidShare）
 
-**把手机的通信能力（短信 / 移动数据 / 可选通话）投射到无基带的 Android 平板上。**
+**把手机的通信能力（短信 / 移动数据 / 可选通话）和屏幕共享到无基带的 Android 平板上。**
 
 只依赖 AOSP 公共接口实现，不使用任何厂商私有协议。
 
@@ -33,8 +33,11 @@
 | **L1** | 短信收发 | 信令通道 + 手机侧 SMS 宿主 | 规划中 |
 | **L2** | 移动数据 | L1 + `tun0` 隧道 + NAT | 规划中 |
 | **L3** | 通话 | L2 + 音频通道 | 可选，最后做 |
+| **L4** | 屏幕共享 + 反向操作 | 仅传输层，**不经过 HAL** | 规划中 |
 
 L1 是唯一里程碑：它打通了 HAL / 传输 / 宿主三层，L2 只是换一个 bridge。
+
+L4 独立于 L1–L3，可以和它们并行推进——它不碰 radio，只复用同一条传输。
 
 ---
 
@@ -71,8 +74,22 @@ L1 是唯一里程碑：它打通了 HAL / 传输 / 宿主三层，L2 只是换�
 1. **平板侧完全接管 radio**，不「借」厂商的 modem —— 避免 `IRadioConfig` 单例冲突
 2. **协议透传 Parcel 字节**，不重新设计 RIL 序列化 —— 省掉一整层 bug
 3. **信令与数据通道分离** —— BLE 跑信令（省电、常连），TCP 跑数据（带宽）
+4. **投屏不经过 HAL** —— 它和 Telephony 没有交集，只在同一条传输上跑另几类消息
 
-详见 [docs/01-architecture.md](docs/01-architecture.md)。
+投屏流向（与上面的通信流完全并行）：
+
+```
+手机                                       平板
+MediaProjection / SurfaceControl            MediaCodec 解码 → SurfaceView
+        ↓ MediaCodec 硬编 H.264                      ↑
+   CSHR VIDEO_FRAME 分片  ──────────────────────────┘
+        ↑
+   CSHR INPUT（归一化坐标）←── 触摸 / 按键
+        ↓
+InputManager.injectInputEvent
+```
+
+详见 [docs/01-architecture.md](docs/01-architecture.md) 与 [docs/07-display-share.md](docs/07-display-share.md)。
 
 ---
 
@@ -80,7 +97,7 @@ L1 是唯一里程碑：它打通了 HAL / 传输 / 宿主三层，L2 只是换�
 
 ```
 androidshare/
-├── docs/               设计文档（架构 / 协议 / 设备矩阵 / 路线图 / 开源清点 / 移植方案）
+├── docs/               设计文档（架构 / 协议 / 设备矩阵 / 路线图 / 开源清点 / 移植方案 / 投屏）
 ├── third_party/
 │   └── cuttlefish-modem-simulator/   上游 modem 模拟器源码（Apache-2.0，原样引入）
 ├── core/
@@ -136,6 +153,7 @@ androidshare/
 | 平板侧 171 个 HIDL 方法（35 个真写，136 个壳） | `hal/template-hidl/` + `hal/mtk-hidl/` |
 | 两端传输与配对 | `transport/` |
 | 手机侧宿主 | `phone/app/` |
+| 投屏采集 + 平板解码 + 输入回流 | `phone/app/` + `core/kotlin/` |
 
 ```bash
 # 设备自查（判断目标设备属于哪一档）
