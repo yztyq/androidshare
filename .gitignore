@@ -1,0 +1,46 @@
+# ── 构建产物 ──
+build/
+out/
+obj/
+*.o
+*.o.d
+*.a
+*.so
+*.so.*
+*.img
+*.apk
+*.dex
+*.class
+*.jar
+!gradle/wrapper/gradle-wrapper.jar
+
+# ── Android / Gradle ──
+.gradle/
+local.properties
+*.iml
+captures/
+.cxx/
+
+# ── CMake / Make ──
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+Makefile
+!devices/*/Makefile
+
+# ── IDE ──
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# ── 系统 ──
+.DS_Store
+Thumbs.db
+
+# ── 项目本地 ──
+*.log
+*.pid
+.secrets
+keys/
+!prebuilt/
