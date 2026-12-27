@@ -1,18 +1,18 @@
 plugins {
-    alias(libs.plugins.android.application)
+    alias(libs.plugins.android.library)
     alias(libs.plugins.kotlin.android)
 }
 
+/**
+ * 接收侧（平板/PC 替身）。同样降成 library，由 app/home 统一打包。
+ * ReceiverActivity 保留为全屏投屏视图，入口从主界面的「投屏」卡片进。
+ */
 android {
     namespace = "com.androidshare.recv"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.androidshare.recv"
         minSdk = 29
-        targetSdk = 35
-        versionCode = 1
-        versionName = "0.1"
     }
 
     buildTypes {

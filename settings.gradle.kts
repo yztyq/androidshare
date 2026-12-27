@@ -27,3 +27,6 @@ include(":app:display-recv")
 
 // 手机侧采集端：MediaProjection → VirtualDisplay → 硬编 → 分片 → 发送
 include(":phone:app")
+
+// 正式应用壳：一个 APK 两副面孔，采集与接收都作为 library 被它打包
+include(":app:home")

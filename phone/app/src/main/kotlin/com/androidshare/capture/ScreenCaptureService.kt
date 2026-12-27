@@ -24,6 +24,7 @@ import androidx.core.app.NotificationCompat
 import com.androidshare.video.Cshr
 import com.androidshare.video.VideoConfig
 import com.androidshare.video.VideoDecoder
+import com.androidshare.share.AppState
 import com.androidshare.transport.CshrFrame
 import com.androidshare.transport.CshrLink
 
@@ -165,6 +166,7 @@ class ScreenCaptureService : Service() {
 
         updateNotification("正在投屏到 $host:$port")
         Log.i(TAG, "采集已启动")
+        AppState.casting = true
 
         // 4. 通信共享与投屏共用同一条链路：投屏只管画面，RIL 信令走同一个 socket
         telephony = PhoneTelephony(
@@ -176,12 +178,19 @@ class ScreenCaptureService : Service() {
     private val linkListener = object : CshrLink.Listener {
         override fun onConnected() {
             Log.i(TAG, "链路已连上，发 VIDEO_CONFIG 并要一帧 IDR")
+            AppState.connected = true
             sendConfig()
             encoder?.requestKeyFrame()
         }
 
+        override fun onPeerHello(name: String, caps: Int) {
+            AppState.peerName = name
+            AppState.peerCaps = caps
+        }
+
         override fun onDisconnected(reason: String) {
             Log.w(TAG, "链路断开：$reason（采集继续，帧先丢）")
+            AppState.connected = false
         }
 
         override fun onFrame(frame: CshrFrame.Frame) {
@@ -218,6 +227,7 @@ class ScreenCaptureService : Service() {
 
     private fun stopAll(reason: String) {
         Log.i(TAG, "停止采集：$reason")
+        AppState.clearLink()
 
         telephony?.stop()
         telephony = null

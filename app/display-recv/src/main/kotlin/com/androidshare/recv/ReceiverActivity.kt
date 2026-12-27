@@ -7,6 +7,7 @@ import android.os.Looper
 import android.util.Log
 import android.widget.FrameLayout
 import android.widget.TextView
+import com.androidshare.share.AppState
 import com.androidshare.share.ShareMsg
 import com.androidshare.transport.CshrFrame
 import com.androidshare.transport.CshrServer
@@ -31,6 +32,9 @@ class ReceiverActivity : Activity() {
     private var server: CshrServer? = null
 
     private val main = Handler(Looper.getMainLooper())
+
+    /** 监听端口由主界面通过 intent extra 传进来，默认 7301。 */
+    private val listenPort: Int by lazy { intent.getIntExtra(EXTRA_PORT, DEFAULT_PORT) }
 
     private var frames = 0L
     private var bytes = 0L
@@ -86,17 +90,19 @@ class ReceiverActivity : Activity() {
         Thread({
             try {
                 val srv = CshrServer(
-                    port = PORT,
+                    port = listenPort,
                     deviceName = "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}",
-                    caps = 0,
+                    // caps 表示"我这端能用这些能力"，不是"我这端能提供 SIM"。
+                    // 留 0 会让手机侧四宫格一直显示"对方未声明语音能力"，明明已经连上了。
+                    caps = CshrFrame.CAP_SMS or CshrFrame.CAP_VOICE,
                     listener = serverListener,
                 )
                 server = srv
                 srv.start()
-                runOnUiThread { setStatus("监听 0.0.0.0:$PORT，等手机连进来…") }
+                runOnUiThread { setStatus("监听 0.0.0.0:$listenPort，等手机连进来…") }
             } catch (e: Exception) {
                 Log.e(TAG, "监听失败：$e")
-                runOnUiThread { setStatus("监听 $PORT 失败：${e.message}") }
+                runOnUiThread { setStatus("监听 $listenPort 失败：${e.message}") }
             }
         }, "as-bind").start()
     }
@@ -105,6 +111,8 @@ class ReceiverActivity : Activity() {
         override fun onClientConnected(name: String) {
             connected = true
             peer = name
+            AppState.connected = true
+            AppState.receiving = true
             setStatus("已连接 $name，等 VIDEO_CONFIG…")
             // 连上就要一次全量：SIM / 信号 / 当前通话 / 最近短信
             val id = reqSeq++
@@ -112,8 +120,15 @@ class ReceiverActivity : Activity() {
             Log.i(TAG, "已发 SYNC reqId=$id")
         }
 
+        override fun onPeerHello(name: String, caps: Int) {
+            AppState.peerName = name
+            AppState.peerCaps = caps
+        }
+
         override fun onClientDisconnected(reason: String) {
             connected = false
+            AppState.connected = false
+            AppState.receiving = false
             setStatus("断开：$reason，等重连…")
             // 画面留着最后一帧，不要清屏——清屏反而让人以为程序挂了
         }
@@ -123,6 +138,7 @@ class ReceiverActivity : Activity() {
                 CshrFrame.VIDEO_CONFIG -> {
                     val cfg = Cshr.decodeConfig(frame.payload)
                     view.config = cfg
+                    view.applyAspect(cfg.width, cfg.height)
                     Log.i(TAG, "VIDEO_CONFIG ${cfg.width}x${cfg.height} ${cfg.bitrate / 1000}kbps ${cfg.fps}fps")
                     setStatus("收到 ${cfg.width}x${cfg.height} @${cfg.fps}fps，解码中")
                 }
@@ -173,6 +189,7 @@ class ReceiverActivity : Activity() {
                         if (v.number.isNotBlank()) append(' ').append(v.number)
                     }
                     Log.i(TAG, simText)
+                    AppState.simText = simText
                 }
 
                 ShareMsg.OP_SIGNAL -> {
@@ -190,12 +207,14 @@ class ReceiverActivity : Activity() {
                         else -> ""
                     }
                     Log.i(TAG, "通话：${if (callText.isEmpty()) "空闲" else callText}")
+                    AppState.callText = callText
                 }
 
                 ShareMsg.OP_SMS -> {
                     val v = ShareMsg.decodeSms(p)
                     smsText = "${v.address}：${v.body}"
                     Log.i(TAG, "短信 $smsText")
+                    AppState.smsText = smsText
                 }
 
                 else -> Log.w(TAG, "未知 IND op=0x${ShareMsg.opOf(p).toString(16)}")
@@ -236,7 +255,7 @@ class ReceiverActivity : Activity() {
                 append(head).append("   帧 ").append(nowFrames)
                 append(" (").append(df).append(" fps)   ")
                 append("%.2f".format(mbps)).append(" Mbps")
-                append('\n').append("解码 ").append(dec).append("   端口 ").append(PORT)
+                append('\n').append("解码 ").append(dec).append("   端口 ").append(listenPort)
                 append('\n').append(tel)
                 if (smsText.isNotEmpty()) {
                     append('\n').append("最近短信 ").append(smsText.take(60))
@@ -250,6 +269,7 @@ class ReceiverActivity : Activity() {
         main.removeCallbacks(statusTick)
         server?.stop()
         server = null
+        AppState.clearLink()
         super.onDestroy()
     }
 
@@ -276,7 +296,10 @@ class ReceiverActivity : Activity() {
     companion object {
         private const val TAG = "AndroidShareRecv"
 
-        /** 与 phone/app 的 CaptureActivity 默认端口、recv.py 默认端口一致。 */
-        private const val PORT = 7301
+        /** 主界面传进来的端口。 */
+        const val EXTRA_PORT = "port"
+
+        /** 与采集端、recv.py 的默认端口一致；intent 里没给就用它。 */
+        private const val DEFAULT_PORT = 7301
     }
 }

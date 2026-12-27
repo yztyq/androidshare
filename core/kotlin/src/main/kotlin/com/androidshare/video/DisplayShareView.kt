@@ -2,10 +2,13 @@ package com.androidshare.video
 
 import android.content.Context
 import android.util.AttributeSet
+import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.view.View
+import android.widget.FrameLayout
 
 /**
  * 平板侧投屏画面 + 反向输入。
@@ -81,6 +84,29 @@ class DisplayShareView @JvmOverloads constructor(
         assembler?.let { asm ->
             // flush 会判死半帧并在需要时给出请求
             asm.flush()?.let { onKeyframeReq?.invoke(it) }
+        }
+    }
+
+    /**
+     * 按源画面宽高比，把自身缩放到父容器内的最大内接矩形并居中。
+     *
+     * 不调这一步，MATCH_PARENT 的 SurfaceView 会直接被拉伸：
+     * 手机竖屏 1080×2400 铺到平板横屏 2944×1840 上，字全被压扁。
+     * 触摸坐标是按本 View 尺寸归一化的，所以缩完之后触点也正好落在画面内。
+     */
+    fun applyAspect(srcW: Int, srcH: Int) {
+        if (srcW <= 0 || srcH <= 0) return
+        post {
+            val parentView = parent as? View ?: return@post
+            val pw = parentView.width
+            val ph = parentView.height
+            if (pw <= 0 || ph <= 0) return@post
+            val scale = minOf(pw.toFloat() / srcW, ph.toFloat() / srcH)
+            val lp = layoutParams as? FrameLayout.LayoutParams ?: return@post
+            lp.width = (srcW * scale).toInt().coerceAtLeast(1)
+            lp.height = (srcH * scale).toInt().coerceAtLeast(1)
+            lp.gravity = Gravity.CENTER
+            layoutParams = lp
         }
     }
 

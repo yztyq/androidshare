@@ -5,23 +5,13 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
 
-    <application
-        android:allowBackup="false"
-        android:label="@string/app_name"
-        android:supportsRtl="true"
-        android:usesCleartextTraffic="true"
-        android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
-
+    <!-- 全屏投屏视图，入口从 app/home 的「投屏」卡片进 -->
+    <application>
         <activity
             android:name=".ReceiverActivity"
             android:configChanges="orientation|screenSize|keyboardHidden|screenLayout"
-            android:exported="true"
-            android:screenOrientation="landscape">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
-        </activity>
+            android:exported="false"
+            android:screenOrientation="landscape" />
     </application>
 
 </manifest>

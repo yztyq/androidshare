@@ -27,6 +27,12 @@ class CshrServer(
         fun onClientConnected(name: String)
         fun onClientDisconnected(reason: String)
         fun onFrame(frame: CshrFrame.Frame)
+
+        /**
+         * 对端 HELLO 解析出来之后回调。它比 [onClientConnected] 晚一步 ——
+         * 连接一建立就要立刻回 SYNC，那时还不知道对方叫什么、支持什么。
+         */
+        fun onPeerHello(name: String, caps: Int) {}
     }
 
     private val running = AtomicBoolean(false)
@@ -124,6 +130,11 @@ class CshrServer(
         override fun onPeerHello(name: String, caps: Int) {
             peerName = name
             Log.i(TAG, "对端是 $name caps=0x%02X".format(caps))
+            try {
+                listener.onPeerHello(name, caps)
+            } catch (e: Exception) {
+                Log.w(TAG, "onPeerHello 回调异常：$e")
+            }
         }
 
         override fun onClosed(reason: String) {

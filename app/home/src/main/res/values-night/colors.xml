@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 暗模式：墨底 · 绿人白环 -->
+<resources>
+    <color name="bg">#0D0E10</color>
+    <color name="card">#1A1C1F</color>
+    <color name="text">#F2F3F5</color>
+    <color name="text_sub">#868B94</color>
+    <color name="accent">#4D8BFF</color>
+    <color name="tile">#16233B</color>
+    <color name="tile_off">#24262A</color>
+    <color name="divider">#26282C</color>
+    <color name="dot_off">#3A3D42</color>
+    <color name="ic_launcher_background">#121417</color>
+</resources>

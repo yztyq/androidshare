@@ -28,6 +28,9 @@ class CshrLink(
         fun onConnected()
         fun onDisconnected(reason: String)
         fun onFrame(frame: CshrFrame.Frame)
+
+        /** 对端 HELLO 解析出来之后回调，此时才知道它叫什么、支持什么。 */
+        fun onPeerHello(name: String, caps: Int) {}
     }
 
     /** 累计统计：跨多次重连累加，关了连接也不清零。 */
@@ -53,6 +56,14 @@ class CshrLink(
                 listener.onFrame(frame)
             } catch (e: Exception) {
                 Log.w(TAG, "onFrame 回调异常：$e")
+            }
+        }
+
+        override fun onPeerHello(name: String, caps: Int) {
+            try {
+                listener.onPeerHello(name, caps)
+            } catch (e: Exception) {
+                Log.w(TAG, "onPeerHello 回调异常：$e")
             }
         }
 
