@@ -199,8 +199,10 @@ class FrameAssembler(
     private fun countParamSets(frame: ByteArray): Int {
         var n = 0
         Cshr.forEachNal(frame, codec) { t, _ ->
-            val isParam = if (codec == Cshr.CODEC_H265) t in 32..34 else (t == 7 || t == 8)
-            if (isParam) n++
+            // 只算 SPS：和 Python 侧 has_sps 的判定范围一致。
+            // 把 PPS 也算进来会让「只有 PPS 没有 SPS」的畸形帧被判成可起播。
+            val isSps = if (codec == Cshr.CODEC_H265) (t == 32 || t == 33) else (t == 7)
+            if (isSps) n++
         }
         return n
     }

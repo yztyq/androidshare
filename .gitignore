@@ -18,6 +18,7 @@ obj/
 .gradle/
 local.properties
 *.iml
+*.aar
 captures/
 .cxx/
 

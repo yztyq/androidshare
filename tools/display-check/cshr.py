@@ -177,6 +177,49 @@ def has_sps(nal: bytes, codec: int = CODEC_H264) -> bool:
     return False
 
 
+def extract_csd(annexb: bytes, codec: int = CODEC_H264) -> bytes:
+    """取出从第一个参数集到第一个非参数集之间的字节，作 MediaFormat 的 csd-0。
+
+    对应 Kotlin 侧 `Cshr.extractCsd`。解 H.264/H.265 时解码器必须拿到 SPS/PPS，
+    这块取错是「解码器一启动就报错」最常见的原因，所以两端必须逐字节一致。
+    找不到参数集时返回空数组。
+    """
+    n = len(annexb)
+    begin = -1
+    end = -1
+    i = 0
+    while i + 2 < n:
+        sc = 0
+        if annexb[i] == 0 and annexb[i + 1] == 0:
+            if annexb[i + 2] == 1:
+                sc = 3
+            elif i + 3 < n and annexb[i + 2] == 0 and annexb[i + 3] == 1:
+                sc = 4
+
+        if sc > 0:
+            hdr_off = i + sc
+            if hdr_off < n:
+                hdr = annexb[hdr_off]
+                if codec == CODEC_H265:
+                    is_param = ((hdr >> 1) & 0x3F) in (32, 33, 34)
+                else:
+                    is_param = (hdr & 0x1F) in (7, 8)
+                if is_param and begin < 0:
+                    begin = i
+                if not is_param and begin >= 0 and end < 0:
+                    end = i
+                    break
+            i = hdr_off
+            continue
+        i += 1
+
+    if begin < 0:
+        return b""
+    if end < 0:
+        end = n
+    return annexb[begin:end]
+
+
 # ---------------------------------------------------------------------- INPUT
 
 

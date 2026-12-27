@@ -97,22 +97,24 @@ InputManager.injectInputEvent
 
 ```
 androidshare/
-├── docs/               设计文档（架构 / 协议 / 设备矩阵 / 路线图 / 开源清点 / 移植方案 / 投屏）
+├── settings.gradle.kts / build.gradle.kts / gradle/   Android 侧构建入口
+├── docs/               设计文档（架构 / 协议 / 设备矩阵 / 路线图 / 开源清点 / 移植方案 / 投屏 / 构建）
 ├── third_party/
 │   └── cuttlefish-modem-simulator/   上游 modem 模拟器源码（Apache-2.0，原样引入）
 ├── core/
 │   ├── cpp/            共用：帧编解码、加密（HAL 和 transport 用）
 │   └── kotlin/         共用：同上（手机侧 App 用）；含投屏解码与输入回流
+│                       └── src/test/resources/vectors.json  与 Python 对拍的测试向量
 ├── hal/
 │   ├── template-hidl/  radio HAL 骨架 + 方法矩阵（HIDL 版，可直接移植）
 │   └── mtk-hidl/       MTK 具体实现（第一台设备目标）
-├── transport/          传输 daemon（两端共用一份）
+├── transport/          传输 daemon（两端共用一份；Python 参考实现已达标）
 ├── phone/app/          手机侧宿主 App（priv-app）
 ├── devices/
 │   └── tb375fc/        设备专属：sepolicy、init rc、屏蔽清单
 └── tools/
     ├── device-check.sh 设备准入自查
-    └── display-check/  投屏分片/重组验证（PC 侧，无依赖）
+    └── display-check/  投屏分片/重组验证（PC 侧，无依赖；含测试向量生成器）
 ```
 
 **每新增一台设备，只需写 `devices/<机型>/` 这一层。** 其余全部复用。
@@ -165,7 +167,20 @@ bash tools/device-check.sh <serial>
 cd tools/display-check
 python make_sample.py && python replay.py sample.cshr
 python -m unittest test_assembler -v
+
+# 重新生成 Kotlin 侧的对拍向量（改了协议或判死条件才需要）
+python make_vectors.py
 ```
+
+**3. Android 侧构建（需要 JDK 17 + Android SDK 35 + Gradle 8.9+）**
+
+```bash
+./gradlew :core:kotlin:testDebugUnitTest    # 跑与 Python 的对拍，不需要真机
+./gradlew :core:kotlin:assembleDebug
+```
+
+`core/kotlin/src/test/resources/vectors.json` 里的期望值是 Python 版实跑录下来的，
+所以这个单测通过 = 两份实现逐字节一致。详见 [docs/09-build.md](docs/09-build.md)。
 
 ---
 
@@ -174,7 +189,7 @@ python -m unittest test_assembler -v
 | 阶段 | 内容 | 验收 | 状态 |
 |---|---|---|---|
 | **P-1** | 屏蔽原厂 radio 栈的空壳试验 | 系统能正常进桌面 | 未开始 |
-| **P0** | 两端 TCP 通道 | 1000 包零丢失，延迟 <30ms | **参考实现达标**，Android 侧待写 |
+| **P0** | 两端 TCP 通道 | 1000 包零丢失，延迟 <30ms | **参考实现达标**（含断网 3s 恢复），Android 侧待写 |
 | **P1** | 平板侧假 SIM 独立跑通 | `dumpsys` 显示 SIM READY | 未开始 |
 | **P2** | 假 SIM 接上手机真实信息 | 平板显示手机真实 IMSI | 未开始 |
 | **P3** | 短信双向（L1） | 平板短信 App 能发能收 | 未开始 |
