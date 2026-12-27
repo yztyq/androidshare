@@ -369,7 +369,15 @@ class LoopbackSource(
             Log.w(TAG, "输入图像只有 ${image.planes.size} 个平面，跳过色度填充")
         }
 
-        return yRowStride * h + uvBytes
+        // 帧大小必须是 YUV420 的语义大小（W×H×1.5），不能按 rowStride 累加。
+        // 这台 MTK 设备给 U/V 平面报的 rowStride 与 Y 相同（1280），按 stride
+        // 累加会得到 1843200 = 2×帧大小，queueInputBuffer 直接抛
+        // "buffer offset and size goes beyond the capacity"（cap=1382400），
+        // 一帧都进不去，表现就是全黑且没有任何异常冒到界面上。
+        if (uvBytes == 0) {
+            Log.w(TAG, "色度平面未填充，planes=${image.planes.size}")
+        }
+        return w * h * 3 / 2
     }
 
     /** 亮度条纹：16 级灰阶循环。 */

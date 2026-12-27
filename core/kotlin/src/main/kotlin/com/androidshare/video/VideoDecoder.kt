@@ -29,6 +29,14 @@ class VideoDecoder(
     private var codec: MediaCodec? = null
     private val info = MediaCodec.BufferInfo()
 
+    /** 喂进去 / 被丢掉 / 渲染出去的帧数，用来区分「没收到」「收到但进不去」「进去了没渲染」。 */
+    var fedFrames = 0L
+        private set
+    var droppedFrames = 0L
+        private set
+    var renderedFrames = 0L
+        private set
+
     /** 整帧上限：1080p 的 IDR 约 100~200 KB，留 4 倍余量。 */
     private val maxInputSize = 1 shl 21
 
@@ -72,13 +80,17 @@ class VideoDecoder(
             restart()
             return false
         }
-        if (inIdx < 0) return false
+        if (inIdx < 0) {
+            droppedFrames++
+            return false
+        }
 
         try {
             val buf = c.getInputBuffer(inIdx)
             if (buf == null) {
                 // 把拿到的输入槽还回去，不要吞掉
                 c.queueInputBuffer(inIdx, 0, 0, ptsUs, 0)
+                droppedFrames++
                 return false
             }
             buf.clear()
@@ -86,9 +98,11 @@ class VideoDecoder(
             c.queueInputBuffer(inIdx, 0, nal.size, ptsUs, 0)
         } catch (e: MediaCodec.CodecException) {
             restart()
+            droppedFrames++
             return false
         }
 
+        fedFrames++
         drain()
         return true
     }
@@ -109,6 +123,7 @@ class VideoDecoder(
                     // Surface 输出模式下 info.size 常为 0，但仍是要渲染的一帧，
                     // 一律 render=true，否则画面不动
                     c.releaseOutputBuffer(outIdx, true)
+                    renderedFrames++
                 }
                 outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                     // 编码端换了分辨率/色彩，Surface 会自动适配，这里只记录

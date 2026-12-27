@@ -140,7 +140,9 @@ class ReceiverActivity : Activity() {
 
             val mbps = db * 8 / 1e6
             val head = if (connected) "已连接 ${if (peer.isEmpty()) "" else peer}" else "未连接"
-            status.text = "$head   帧 $nowFrames (${df} fps)   ${"%.2f".format(mbps)} Mbps\n端口 $PORT"
+            val dec = view.decoderStats ?: "无解码器"
+            status.text = "$head   帧 $nowFrames (${df} fps)   ${"%.2f".format(mbps)} Mbps\n" +
+                "解码 $dec   端口 $PORT"
             main.postDelayed(this, 1000)
         }
     }

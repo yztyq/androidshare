@@ -181,9 +181,51 @@ dec.start()
 | 块 | 位置 | 状态 |
 |---|---|---|
 | PC 侧协议验证（分片 + 重组） | `tools/display-check/` | **已跑通，17 个用例全过** |
-| 协议实现双向对拍（Kotlin ↔ Python） | `core/kotlin/` + `vectors.json` | 代码就绪，8 个向量用例，未编译执行 |
-| 手机侧采集发送 | `phone/app/` | 代码就绪，未编译、未上真机 |
-| 平板侧接收解码上屏 | `app/display-recv/` + `core/kotlin/` | 代码就绪，未编译、未上真机 |
+| 协议实现双向对拍（Kotlin ↔ Python） | `core/kotlin/` + `vectors.json` | **已编译，9 个用例全过** |
+| 手机侧采集发送 | `phone/app/` | **已上真机，与平板全链路贯通** |
+| 平板侧接收解码上屏 | `app/display-recv/` + `core/kotlin/` | **已上真机，零丢帧** |
+
+### 10.1 真机首测结果
+
+ZTE A2022（Android 13 / arm64-v8a）→ 联想小新 TB375FC（Android 17 / arm64-v8a），
+同一 WiFi 局域网（192.168.3.0/24），明文直连，端口 7301。
+
+实测参数：864×1920（手机竖屏原分辨率）、6000 kbps、30 fps 配置、GOP 30、
+H.264 Baseline、CSD 31 字节。两端日志对得上：
+
+| 端 | 日志 |
+|---|---|
+| 手机 | `已连接 192.168.3.130:7301` → `VIDEO_CONFIG 864x1920 6000000 30fps 发送成功` → `编码器启动 864x1920 @30 6000kbps` → `拿到 CSD 31 字节` |
+| 平板 | `监听 0.0.0.0:7301` → `客户端接入 192.168.3.131:47828` → `对端 HELLO：ZTE ZTE A2022 proto=0x00010000 nonce=16字节` → 解码器 `c2.mtk.avc.decoder` start → `first render dataSpace=258` |
+
+平板状态栏峰值 `帧 894 (91 fps) 4.40 Mbps` / `解码 进 871 / 丢 0 / 出 859`，
+静态时 `帧 1267 (0 fps) 0.00 Mbps` / `解码 进 1247 / 丢 0 / 出 1234`。
+**全程零丢帧，画面文字清晰可读。**
+
+### 10.2 首测抓到的四个真 bug
+
+这四个都是「代码写得好看、一上真机就现形」的类型，记下来免得后人重犯：
+
+| # | 现象 | 根因 | 修法 |
+|---|---|---|---|
+| 1 | 自环 demo 全黑，无任何异常冒到界面 | `LoopbackSource.fillYuv` 按 `rowStride` 累加算帧大小，而这台 MTK 给 U/V 平面报的 rowStride 与 Y 相同（1280），算出 1843200 = 2×帧大小，`queueInputBuffer` 直接抛 `buffer offset and size goes beyond the capacity`，一帧都进不去 | 返回 `w*h*3/2`（YUV420 语义大小），与 stride 无关 |
+| 2 | 手机一连上平板，平板就崩 | `CshrServer` 的读线程直接改 TextView → `CalledFromWrongThreadException` | 全部状态更新 `post` 到 UI 线程 |
+| 3 | 平板启动即崩 | `ServerSocket.bind` 在主线程 → `NetworkOnMainThreadException` | bind 挪到 `as-bind` 线程 |
+| 4 | 帧数在涨、画面全黑 | `DisplayShareView` 只在 `surfaceChanged` 建解码器，而 `VIDEO_CONFIG` 来自网络必然晚到 | config 与 surface 谁后到谁触发 `rebuildDecoder()` |
+
+### 10.3 帧率不设上限：已知限制
+
+`KEY_FRAME_RATE` 只是提示，不限流。手机在静态界面上只出 **2 fps**（SurfaceFlinger
+不产新帧，属正常省电行为，不是故障）；一旦画面滚动立刻冲到 **118 fps / 6.2 Mbps**。
+
+加 `KEY_MAX_FPS_TO_ENCODER` 后实测仍 119 fps —— ZTE A2022 的 `c2.mtk.avc.encoder`
+**忽略这个键**。真正限帧做不到，因为 A 路径下 VirtualDisplay 直接把画面送进编码器
+的 input surface，中间没有能插手的环节。
+
+结论：**限帧属于 B 路线的附带收益**。B 路线走 ImageReader / GL 中转 + buffer input，
+帧要自己按节奏往编码器送，限帧是顺带的。现阶段 118 fps 在局域网下平板零丢帧、
+画面流畅，代价只是手机发热与耗电偏高；静止时自动掉回 0–2 fps，长时间挂机不费电。
+
 
 `tools/display-check/` 的存在意义是先证伪：分片边界、丢片判死这些纯逻辑问题
 不该等到平板上才暴露。它已经抓到一个真实缺陷——P 帧通常只有一片，丢一片

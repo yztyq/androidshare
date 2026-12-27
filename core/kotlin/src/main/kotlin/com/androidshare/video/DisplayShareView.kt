@@ -40,6 +40,12 @@ class DisplayShareView @JvmOverloads constructor(
     /** 需要向手机侧请求 IDR 时回调，参数是 CSHR KEYFRAME_REQ 的 4 字节。 */
     var onKeyframeReq: ((ByteArray) -> Unit)? = null
 
+    /** 解码器统计，给上层显示用。null 表示还没建解码器。 */
+    val decoderStats: String?
+        get() = decoder?.let {
+            "进 ${it.fedFrames} / 丢 ${it.droppedFrames} / 出 ${it.renderedFrames}"
+        }
+
     private var assembler: FrameAssembler? = null
     private var decoder: VideoDecoder? = null
     private var cachedEntry: ByteArray? = null
