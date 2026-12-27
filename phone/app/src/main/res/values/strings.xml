@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">安卓互联 采集</string>
+    <string name="title">安卓互联 · 手机侧采集</string>
+    <string name="hint">填运行 tools/display-check/recv.py 的那台机器的局域网 IP。</string>
+    <string name="host_hint">接收端 IP</string>
+    <string name="port_hint">端口（默认 7301）</string>
+    <string name="start">开始投屏</string>
+    <string name="stop">停止</string>
+</resources>

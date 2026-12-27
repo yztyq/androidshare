@@ -515,6 +515,28 @@
    "expectSha256": "8b839821a1eaeefefd593874d94dfe8bc2394dc3e406cb587e809749b806c713",
    "inputHex": "000000016742001e95a8aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0000000168ce3c80bbbbbbbbbb000000016500070e151c232a31383f464d545b626970777e858c939aa1a8afb6bdc4cbd2d9e0e7eef5fc030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb020910171e252c333a41"
   },
+  "envelope": {
+   "flags": 1,
+   "headerSize": 16,
+   "hex": "43534852014101000700000004000000deadbeef",
+   "magicHex": "43534852",
+   "maxPayload": 1048576,
+   "payloadHex": "deadbeef",
+   "seq": 7,
+   "type": 65,
+   "typeNames": {
+    "ERROR": 127,
+    "HEARTBEAT": 48,
+    "HEARTBEAT_ACK": 49,
+    "HELLO": 1,
+    "HELLO_ACK": 2,
+    "INPUT": 66,
+    "KEYFRAME_REQ": 67,
+    "VIDEO_CONFIG": 64,
+    "VIDEO_FRAME": 65
+   },
+   "version": 1
+  },
   "frameHeaderSize": 24,
   "input": {
    "action": 3,

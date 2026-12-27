@@ -25,6 +25,20 @@ sys.path.insert(0, os.path.join(ROOT, "tools", "display-check"))
 import cshr                                  # noqa: E402
 from assembler import FrameAssembler         # noqa: E402
 
+
+def _load_frame_module():
+    """按路径加载 transport/cshr/frame.py（display-check 的 cshr.py 与它重名）。"""
+    import importlib.util
+
+    p = os.path.join(ROOT, "transport", "cshr", "frame.py")
+    spec = importlib.util.spec_from_file_location("csframe", p)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+cf = _load_frame_module()
+
 OUT = os.path.join(ROOT, "core", "kotlin", "src", "test", "resources", "vectors.json")
 
 # ---- 确定性 NAL，保证每次生成的向量完全一致
@@ -198,7 +212,37 @@ def build_proto_cases() -> dict:
         "frameHeaderSize": cshr._FRAME.size,
         "inputSize": cshr._INPUT.size,
         "configSize": cshr._CFG.size,
+        "envelope": build_envelope_case(),
     }
+
+
+def build_envelope_case() -> dict:
+    """帧信封：magic / 版本 / 类型 / flags / seq / length 的字节序。"""
+    payload = b"\xde\xad\xbe\xef"
+    raw = cf.encode(cf.VIDEO_FRAME, 7, payload, flags=1)
+    parsed = cf.decode(raw)
+    return dict(
+        hex=raw.hex(),
+        type=parsed.type,
+        seq=parsed.seq,
+        flags=parsed.flags,
+        version=parsed.version,
+        payloadHex=parsed.payload.hex(),
+        headerSize=cf.HEADER_SIZE,
+        maxPayload=cf.MAX_PAYLOAD,
+        magicHex=cf.MAGIC.hex(),
+        typeNames={
+            "VIDEO_CONFIG": cf.VIDEO_CONFIG,
+            "VIDEO_FRAME": cf.VIDEO_FRAME,
+            "INPUT": cf.INPUT,
+            "KEYFRAME_REQ": cf.KEYFRAME_REQ,
+            "HEARTBEAT": cf.HEARTBEAT,
+            "HEARTBEAT_ACK": cf.HEARTBEAT_ACK,
+            "HELLO": cf.HELLO,
+            "HELLO_ACK": cf.HELLO_ACK,
+            "ERROR": cf.ERROR,
+        },
+    )
 
 
 def main() -> int:

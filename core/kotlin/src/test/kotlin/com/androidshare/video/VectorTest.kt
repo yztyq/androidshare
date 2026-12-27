@@ -7,6 +7,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import com.androidshare.transport.CshrFrame
 import java.security.MessageDigest
 
 /**
@@ -142,6 +143,40 @@ class VectorTest {
             at += len
         }
         assertArrayEquals("拼回原帧", nal, joined)
+    }
+
+    @Test
+    fun envelopeMatchesPython() {
+        val e = root.getJSONObject("proto").getJSONObject("envelope")
+
+        assertEquals("帧头长度", e.getInt("headerSize"), CshrFrame.HEADER_SIZE)
+        assertEquals("载荷上限", e.getInt("maxPayload"), CshrFrame.MAX_PAYLOAD)
+        assertArrayEquals("magic", hex(e.getString("magicHex")), CshrFrame.MAGIC)
+
+        val payload = hex(e.getString("payloadHex"))
+        val want = hex(e.getString("hex"))
+        val got = CshrFrame.encode(
+            e.getInt("type"), e.getInt("seq"), payload, e.getInt("flags"),
+        )
+        assertArrayEquals("信封字节", want, got)
+
+        val f = CshrFrame.decode(want)
+        assertEquals("type", e.getInt("type"), f.type)
+        assertEquals("seq", e.getInt("seq"), f.seq)
+        assertEquals("flags", e.getInt("flags"), f.flags)
+        assertEquals("version", e.getInt("version"), f.version)
+        assertArrayEquals("payload", payload, f.payload)
+
+        val names = e.getJSONObject("typeNames")
+        assertEquals(CshrFrame.HELLO, names.getInt("HELLO"))
+        assertEquals(CshrFrame.HELLO_ACK, names.getInt("HELLO_ACK"))
+        assertEquals(CshrFrame.VIDEO_CONFIG, names.getInt("VIDEO_CONFIG"))
+        assertEquals(CshrFrame.VIDEO_FRAME, names.getInt("VIDEO_FRAME"))
+        assertEquals(CshrFrame.INPUT, names.getInt("INPUT"))
+        assertEquals(CshrFrame.KEYFRAME_REQ, names.getInt("KEYFRAME_REQ"))
+        assertEquals(CshrFrame.HEARTBEAT, names.getInt("HEARTBEAT"))
+        assertEquals(CshrFrame.HEARTBEAT_ACK, names.getInt("HEARTBEAT_ACK"))
+        assertEquals(CshrFrame.ERROR, names.getInt("ERROR"))
     }
 
     // ------------------------------------------------------------ 重组器

@@ -111,7 +111,7 @@ androidshare/
 │   ├── template-hidl/  radio HAL 骨架 + 方法矩阵（HIDL 版，可直接移植）
 │   └── mtk-hidl/       MTK 具体实现（第一台设备目标）
 ├── transport/          传输 daemon（两端共用一份；Python 参考实现已达标）
-├── phone/app/          手机侧宿主 App（priv-app）
+├── phone/app/          手机侧采集端（MediaProjection → 硬编 → 分片 → 发送）；最终形态为 priv-app
 ├── devices/
 │   └── tb375fc/        设备专属：sepolicy、init rc、屏蔽清单
 └── tools/
@@ -187,6 +187,20 @@ python make_vectors.py
 所以这个单测通过 = 两份实现逐字节一致。`app/display-demo` 是投屏的自环演示——
 不需要手机、不需要网络，设备自己编码再自己解码上屏。详见
 [docs/09-build.md](docs/09-build.md) 与 [app/display-demo/README.md](app/display-demo/README.md)。
+
+**4. 手机侧采集 → PC 接收（平板还没适配时的验证路径）**
+
+```bash
+# PC：先起接收器，它会报帧率、码率、重组质量
+python tools/display-check/recv.py            # 监听 0.0.0.0:7301
+
+# 手机：装上采集端，填 PC 的局域网 IP，点开始并同意投屏授权
+gradle :phone:app:installDebug
+```
+
+手机侧走 MediaProjection（普通 APK 就能跑），编码器开 surface 输入，
+分片后经 `CshrLink` 发送。详见 [docs/10-capture.md](docs/10-capture.md)
+与 [phone/app/README.md](phone/app/README.md)。
 
 ---
 
