@@ -75,7 +75,7 @@
 - 曲线：P-256（BoringSSL 内置）
 - PIN 由手机侧生成 6 位数字并显示
 - `pin_proof = HMAC(K, PIN)`，双方互验
-- 配对成功后密钥存 `/data/local/rilbridge/session.key`（权限 0600）
+- 配对成功后密钥存 `/data/local/androidshare/session.key`（权限 0600）
 
 ## 5. RIL 透传
 

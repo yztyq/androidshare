@@ -1,4 +1,4 @@
-# 安卓互联（RilBridge）
+# 安卓互联（AndroidShare）
 
 **把手机的通信能力（短信 / 移动数据 / 可选通话）投射到无基带的 Android 平板上。**
 
@@ -18,7 +18,7 @@
 
 三者都是闭源，逆向一次就锁死在版本上，系统一升级就废。
 
-**RilBridge 走的是另一条路**：只用 `IRadio` / `TelephonyManager` / `SmsManager` 这些 AOSP 标准接口，自己拼一套。
+**AndroidShare 走的是另一条路**：只用 `IRadio` / `TelephonyManager` / `SmsManager` 这些 AOSP 标准接口，自己拼一套。
 
 代价是平板侧要自己写 radio HAL，收益是**不绑厂商、不绑 SoC、可长期维护**。
 
@@ -44,18 +44,18 @@ L1 是唯一里程碑：它打通了 HAL / 传输 / 宿主三层，L2 只是换�
 ┌─ 平板侧（无基带 Android）
 │   Telephony 框架
 │       ↓
-│   rilbridge-hal        自写 radio HAL（HIDL / AIDL）
+│   androidshare-hal        自写 radio HAL（HIDL / AIDL）
 │       ├─ IRadio 接口实现
 │       ├─ 假 UICC（APDU 响应器）
 │       └─ 后端 = 网络请求
 │       ↓
-│   rilbridge-transport  发现 + 加密 + 收发
+│   androidshare-transport  发现 + 加密 + 收发
 └─
 
           ↕  自定义帧（AES-GCM）
 
 ┌─ 手机侧（有卡的 Android）
-│   rilbridge-transport
+│   androidshare-transport
 │       ↓
 │   ComHost              priv-app 前台服务
 │       ├─ IMSI / ICCID  → TelephonyManager
@@ -79,7 +79,7 @@ L1 是唯一里程碑：它打通了 HAL / 传输 / 宿主三层，L2 只是换�
 ## 目录
 
 ```
-rilbridge/
+androidshare/
 ├── docs/               设计文档（架构 / 协议 / 设备矩阵 / 路线图）
 ├── core/
 │   ├── cpp/            共用：帧编解码、加密（HAL 和 transport 用）
