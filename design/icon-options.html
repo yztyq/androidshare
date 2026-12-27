@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>安卓互联 · 图标方案</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  html, body { width:1728px; height:1010px; overflow:hidden; }
+  body {
+    background:#F7F8FA;
+    font-family:"Microsoft YaHei","PingFang SC",sans-serif; color:#1A1A1A;
+    padding:56px 140px 0 140px;
+  }
+  .head { display:flex; align-items:baseline; gap:24px; margin-bottom:44px; }
+  .head h1 { font-size:40px; font-weight:700; letter-spacing:1px; }
+  .head span { font-size:24px; color:#9AA0A6; }
+
+  .row { display:flex; gap:56px; }
+  .row + .row { margin-top:64px; }
+  .cell { width:320px; }
+  .icon {
+    width:320px; height:320px; overflow:hidden;
+    display:flex; align-items:center; justify-content:center;
+    background:var(--bg);
+  }
+  .squircle { border-radius:72px; }        /* 22.5% */
+  .circle   { border-radius:50%; }
+  .label { margin-top:26px; font-size:26px; color:#4A4E54; text-align:center; letter-spacing:.5px; }
+  .label b { font-weight:600; color:#1A1A1A; }
+</style>
+</head>
+<body>
+
+<div class="head">
+  <h1>图标方案</h1>
+  <span>安卓小人居中 + 四箭头闭环 · 上排圆角方 / 下排圆形遮罩</span>
+</div>
+
+<div class="row">
+  <div class="cell"><div class="icon squircle" style="--bg:#0A6CFF;--fg:#FFFFFF;--arrow:#FFFFFF"></div><div class="label"><b>A</b> 品牌蓝底</div></div>
+  <div class="cell"><div class="icon squircle" style="--bg:#FFFFFF;--fg:#0A6CFF;--arrow:#0A6CFF;box-shadow:inset 0 0 0 2px #E8EAEE"></div><div class="label"><b>B</b> 白底蓝线</div></div>
+  <div class="cell"><div class="icon squircle" style="--bg:#1A1A1A;--fg:#FFFFFF;--arrow:#0A6CFF"></div><div class="label"><b>C</b> 墨黑底</div></div>
+  <div class="cell"><div class="icon squircle" style="--bg:#F2F3F5;--fg:#1A1A1A;--arrow:#0A6CFF;box-shadow:inset 0 0 0 2px #E4E7EB"></div><div class="label"><b>D</b> 界面同色底</div></div>
+</div>
+
+<div class="row">
+  <div class="cell"><div class="icon circle" style="--bg:#0A6CFF;--fg:#FFFFFF;--arrow:#FFFFFF"></div><div class="label"><b>A</b> 品牌蓝底</div></div>
+  <div class="cell"><div class="icon circle" style="--bg:#FFFFFF;--fg:#0A6CFF;--arrow:#0A6CFF;box-shadow:inset 0 0 0 2px #E8EAEE"></div><div class="label"><b>B</b> 白底蓝线</div></div>
+  <div class="cell"><div class="icon circle" style="--bg:#1A1A1A;--fg:#FFFFFF;--arrow:#0A6CFF"></div><div class="label"><b>C</b> 墨黑底</div></div>
+  <div class="cell"><div class="icon circle" style="--bg:#F2F3F5;--fg:#1A1A1A;--arrow:#0A6CFF;box-shadow:inset 0 0 0 2px #E4E7EB"></div><div class="label"><b>D</b> 界面同色底</div></div>
+</div>
+
+<script>
+const svg = `
+<svg viewBox="0 0 1024 1024" width="320" height="320" xmlns="http://www.w3.org/2000/svg">
+  <!-- 环形四箭头：顺时针闭环 -->
+  <g fill="var(--arrow)">
+    <g transform="rotate(0 512 512)">
+      <path d="M733.7 228.3 A360 360 0 0 1 854.4 623.2" fill="none"
+            stroke="var(--arrow)" stroke-width="52"/>
+      <polygon points="820.2,612.1 888.6,634.3 827.8,705.0"/>
+    </g>
+    <g transform="rotate(90 512 512)">
+      <path d="M733.7 228.3 A360 360 0 0 1 854.4 623.2" fill="none"
+            stroke="var(--arrow)" stroke-width="52"/>
+      <polygon points="820.2,612.1 888.6,634.3 827.8,705.0"/>
+    </g>
+    <g transform="rotate(180 512 512)">
+      <path d="M733.7 228.3 A360 360 0 0 1 854.4 623.2" fill="none"
+            stroke="var(--arrow)" stroke-width="52"/>
+      <polygon points="820.2,612.1 888.6,634.3 827.8,705.0"/>
+    </g>
+    <g transform="rotate(270 512 512)">
+      <path d="M733.7 228.3 A360 360 0 0 1 854.4 623.2" fill="none"
+            stroke="var(--arrow)" stroke-width="52"/>
+      <polygon points="820.2,612.1 888.6,634.3 827.8,705.0"/>
+    </g>
+  </g>
+
+  <!-- 安卓小人 -->
+  <g fill="var(--fg)" transform="translate(512,512) scale(16) translate(-12,-12.9)">
+    <path d="M5.5 10 a6.5 6.5 0 0 1 13 0 z"/>
+    <rect x="5.5" y="10.8" width="13" height="8.8" rx="1.7"/>
+    <rect x="3.4" y="10.8" width="1.8" height="6.4" rx="0.9"/>
+    <rect x="18.8" y="10.8" width="1.8" height="6.4" rx="0.9"/>
+    <rect x="7.6" y="20.4" width="1.8" height="2.6" rx="0.9"/>
+    <rect x="14.6" y="20.4" width="1.8" height="2.6" rx="0.9"/>
+  </g>
+
+  <!-- 天线 -->
+  <g stroke="var(--fg)" stroke-width="1" stroke-linecap="round"
+     transform="translate(512,512) scale(16) translate(-12,-12.9)">
+    <line x1="8.7" y1="4.9" x2="7.0" y2="2.7"/>
+    <line x1="15.3" y1="4.9" x2="17.0" y2="2.7"/>
+  </g>
+
+  <!-- 眼睛（背景色挖空） -->
+  <g fill="var(--bg)" transform="translate(512,512) scale(16) translate(-12,-12.9)">
+    <circle cx="9.6" cy="7.5" r="1.05"/>
+    <circle cx="14.4" cy="7.5" r="1.05"/>
+  </g>
+</svg>`;
+
+document.querySelectorAll('.icon').forEach(el => { el.innerHTML = svg; });
+</script>
+
+</body>
+</html>
