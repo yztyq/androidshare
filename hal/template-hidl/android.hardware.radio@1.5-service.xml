@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  AndroidShare radio HAL 的 VINTF manifest 片段（HIDL 1.5 / slot1）
+
+  放置位置二选一：
+    1) 并入 /vendor/etc/vintf/manifest.xml 的 <manifest> 节点内
+    2) 单独放 /vendor/etc/vintf/manifest.d/androidshare-radio.xml
+
+  前置条件：原厂 radio HAL 必须先退出（见 docs/06-port-plan.md P0-1），
+  否则同一 fqname 冲突，注册失败或框架绑到错误的实现上。
+-->
+<manifest version="1.0" type="device">
+    <hal format="hidl">
+        <name>android.hardware.radio</name>
+        <transport>hwbinder</transport>
+        <version>1.5</version>
+        <interface>
+            <name>IRadio</name>
+            <instance>slot1</instance>
+        </interface>
+        <fqname>@1.5::IRadio/slot1</fqname>
+    </hal>
+</manifest>

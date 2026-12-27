@@ -57,7 +57,7 @@ L1 是唯一里程碑：它打通了 HAL / 传输 / 宿主三层，L2 只是换�
 ┌─ 手机侧（有卡的 Android）
 │   androidshare-transport
 │       ↓
-│   ComHost              priv-app 前台服务
+│   AndroidShareHost     priv-app 前台服务
 │       ├─ IMSI / ICCID  → TelephonyManager
 │       ├─ APDU          → 真实 UICC
 │       ├─ 短信           → SmsManager
@@ -80,12 +80,14 @@ L1 是唯一里程碑：它打通了 HAL / 传输 / 宿主三层，L2 只是换�
 
 ```
 androidshare/
-├── docs/               设计文档（架构 / 协议 / 设备矩阵 / 路线图）
+├── docs/               设计文档（架构 / 协议 / 设备矩阵 / 路线图 / 开源清点 / 移植方案）
+├── third_party/
+│   └── cuttlefish-modem-simulator/   上游 modem 模拟器源码（Apache-2.0，原样引入）
 ├── core/
 │   ├── cpp/            共用：帧编解码、加密（HAL 和 transport 用）
 │   └── kotlin/         共用：同上（手机侧 App 用）
 ├── hal/
-│   ├── template-hidl/  radio HAL 骨架（HIDL 版，可直接移植）
+│   ├── template-hidl/  radio HAL 骨架 + 方法矩阵（HIDL 版，可直接移植）
 │   └── mtk-hidl/       MTK 具体实现（第一台设备目标）
 ├── transport/          传输 daemon（两端共用一份）
 ├── phone/app/          手机侧宿主 App（priv-app）
@@ -119,14 +121,25 @@ androidshare/
 
 ## 快速开始
 
-当前仓库处于骨架阶段，第一批可执行的东西是：
+当前仓库的实质内容分两块：
+
+**1. 上游可复用代码（已就位，9067 行）**
+
+`third_party/cuttlefish-modem-simulator/` 里是 cuttlefish 的 modem 模拟器原样代码：SIM 卡文件系统（54 个 EF）、短信 PDU 编解码、通话状态机、网络注册、86 条 AT 命令。**modem 该有的行为它都有**，我们只换掉它的通道层。
+
+清点与证据见 [docs/05-opensource-inventory.md](docs/05-opensource-inventory.md)，改造清单见 [docs/06-port-plan.md](docs/06-port-plan.md)。
+
+**2. 自己的活儿**
+
+| 要做 | 在哪 |
+|---|---|
+| 平板侧 171 个 HIDL 方法（35 个真写，136 个壳） | `hal/template-hidl/` + `hal/mtk-hidl/` |
+| 两端传输与配对 | `transport/` |
+| 手机侧宿主 | `phone/app/` |
 
 ```bash
-# 1 设备自查（判断目标设备属于哪一档）
+# 设备自查（判断目标设备属于哪一档）
 bash tools/device-check.sh <serial>
-
-# 2 通道连通性测试（P0 阶段产物）
-./tools/probe --peer <ip>:51820
 ```
 
 ---
@@ -151,4 +164,6 @@ bash tools/device-check.sh <serial>
 
 ## 许可
 
-内部项目，暂不对外发布。
+本项目自身许可**待定**（需在正式分发前补 `LICENSE`）。
+
+`third_party/` 下的代码为 **Apache License 2.0**，来自 Google cuttlefish 项目，原始版权头逐文件保留，未作修改。分发时需一并保留其版权声明。
