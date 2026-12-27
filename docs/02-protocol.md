@@ -78,8 +78,26 @@
 
 - 曲线：P-256（BoringSSL 内置）
 - PIN 由手机侧生成 6 位数字并显示
-- `pin_proof = HMAC(K, PIN)`，双方互验
+- `pin_proof = HMAC(auth_key, PIN)`，其中
+  `auth_key = HKDF(K, salt=nonce_A||nonce_B, info="androidshare/v1/pin-proof")`
+- 双方互验 `pin_proof`，不一致即断开
 - 配对成功后密钥存 `/data/local/androidshare/session.key`（权限 0600）
+
+会话密钥的实际派生（`transport/cshr/crypto.py` 已实现）：
+
+```
+master  = HKDF(K, salt, info="androidshare/v1/session")
+k_c2s   = HKDF(master, salt, info="androidshare/v1/c2s")
+k_s2c   = HKDF(master, salt, info="androidshare/v1/s2c")
+```
+
+**为什么不是 `HMAC(K, PIN)`**：ECDH 的原始输出不是均匀分布的密钥材料，直接当
+HMAC 的 key 不规范。过一遍 HKDF 代价为零，且能把 `pin_proof` 与帧加密密钥
+彻底分开——否则 PIN 证明用的密钥和加密用的密钥同源，泄漏面变大。
+
+两个方向各用一把密钥，AES-GCM 的 nonce 前缀就无需再按方向区分；前缀若按
+发送/接收区分，同一把密钥在两端会算出不同 nonce，密文直接解不开。
+
 
 ## 5. RIL 透传
 
