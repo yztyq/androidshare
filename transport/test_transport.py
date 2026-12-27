@@ -14,7 +14,7 @@ import threading
 import time
 import unittest
 
-from cshr import crypto, frame, handshake, link
+from cshr import crypto, frame, handshake, link, reconnect
 
 
 class TestFrame(unittest.TestCase):
@@ -252,6 +252,94 @@ class TestLink(unittest.TestCase):
         finally:
             lb.close()
             a.close()
+
+
+class TestBackoff(unittest.TestCase):
+    def test_sequence_doubles_then_caps(self):
+        b = reconnect.Backoff(base=1.0, cap=30.0, factor=2.0, jitter=0.0)
+        seq = [b.next() for _ in range(7)]
+        self.assertEqual(seq, [1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 30.0])
+
+    def test_jitter_stays_within_bounds(self):
+        b = reconnect.Backoff(base=1.0, cap=30.0, factor=2.0, jitter=0.25)
+        for _ in range(20):
+            d = b.next()
+            self.assertGreater(d, 0)
+            self.assertLessEqual(d, 30.0)
+
+    def test_reset_restarts_from_base(self):
+        b = reconnect.Backoff(base=2.0, jitter=0.0)
+        b.next(); b.next()
+        self.assertEqual(b.attempts, 2)
+        b.reset()
+        self.assertEqual(b.next(), 2.0)
+
+    def test_jitter_can_be_negative_but_never_zero(self):
+        b = reconnect.Backoff(base=1.0, cap=30.0, jitter=0.9)
+        for _ in range(50):
+            self.assertGreater(b.next(), 0.049)
+
+
+class TestReconnect(unittest.TestCase):
+    def test_client_runner_reconnects_after_drop(self):
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        srv.settimeout(0.2)
+        port = srv.getsockname()[1]
+        accepted = {"n": 0}
+
+        def server_loop():
+            while accepted["n"] < 4:
+                try:
+                    c, _ = srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                accepted["n"] += 1
+                # 主动断开，逼客户端重连
+                time.sleep(0.05)
+                c.close()
+
+        th = threading.Thread(target=server_loop, daemon=True)
+        th.start()
+
+        def dial(sock):
+            return link.Link(sock, name="t", heartbeat_interval=0.2).start()
+
+        runner = reconnect.ClientRunner(
+            "127.0.0.1", port, dial=dial,
+            backoff=reconnect.Backoff(base=0.05, cap=0.2, jitter=0.0),
+            connect_timeout=1.0,
+        ).start()
+        try:
+            deadline = time.monotonic() + 5
+            while runner.reconnects < 2 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertGreaterEqual(runner.reconnects, 2,
+                                    "客户端在反复断开的情况下没能持续重连")
+        finally:
+            runner.stop()
+            srv.close()
+
+    def test_runner_stops_cleanly(self):
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+
+        runner = reconnect.ClientRunner(
+            "127.0.0.1", port,
+            dial=lambda s: link.Link(s, name="t", heartbeat_interval=0.2).start(),
+            backoff=reconnect.Backoff(base=0.05, jitter=0.0),
+        ).start()
+        time.sleep(0.2)
+        runner.stop()
+        self.assertFalse(runner.alive)
+        srv.close()
 
 
 if __name__ == "__main__":

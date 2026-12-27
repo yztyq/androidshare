@@ -29,7 +29,7 @@ import socket
 import sys
 import time
 
-from cshr import crypto, frame, handshake, link
+from cshr import crypto, frame, handshake, link, reconnect
 
 NAME = "androidshare-daemon"
 CAPS = frame.CAP_SMS | frame.CAP_DATA | frame.CAP_APDU | frame.CAP_VOICE
@@ -158,39 +158,40 @@ def main() -> int:
         print("错误：非 plain 模式必须给 --pin", file=sys.stderr)
         return 2
 
-    try:
-        if a.listen:
-            host, _, port = a.listen.rpartition(":")
-            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            srv.bind((host or "0.0.0.0", int(port)))
-            srv.listen(1)
-            _log(f"[server] 监听 {a.listen}")
-            conn, addr = srv.accept()
-            _log(f"[server] 接入 {addr}")
-            lk = serve_once(conn, a.pin, a.plain)
-            srv.close()
-        else:
-            host, _, port = a.connect.rpartition(":")
-            conn = socket.create_connection((host or "127.0.0.1", int(port)), timeout=10)
-            conn.settimeout(None)
-            _log(f"[client] 已连 {a.connect}")
-            lk = connect_once(conn, a.pin, a.plain)
-    except (handshake.HandshakeError, frame.ProtocolError, ConnectionError) as e:
-        print(f"握手失败：{e}", file=sys.stderr)
-        return 1
+    host_s, _, port_s = (a.listen or a.connect).rpartition(":")
+    host = host_s or ("0.0.0.0" if a.listen else "127.0.0.1")
+    port = int(port_s)
+
+    if a.listen:
+        _log(f"[server] 监听 {host}:{port}")
+        runner = reconnect.ServerRunner(
+            host, port,
+            serve=lambda s: serve_once(s, a.pin, a.plain),
+            on_event=lambda m: _log(f"[server] {m}"),
+        ).start()
+    else:
+        _log(f"[client] 拨号 {host}:{port}")
+        runner = reconnect.ClientRunner(
+            host, port,
+            dial=lambda s: connect_once(s, a.pin, a.plain),
+            on_event=lambda m: _log(f"[client] {m}"),
+        ).start()
 
     deadline = time.monotonic() + a.seconds if a.seconds > 0 else None
     try:
-        while lk.alive:
-            time.sleep(0.5)
+        while runner.alive:
+            time.sleep(0.3)
             if deadline and time.monotonic() > deadline:
                 break
     except KeyboardInterrupt:
         pass
 
-    print(f"\n统计 {lk.name}: {lk.stats.snapshot()}")
-    lk.close("主动退出")
+    lk = getattr(runner, "link", None)
+    if lk:
+        print(f"\n统计 {lk.name}: {lk.stats.snapshot()}")
+    if isinstance(runner, reconnect.ClientRunner):
+        print(f"重连次数 {runner.reconnects}")
+    runner.stop()
     return 0
 
 

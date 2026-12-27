@@ -19,8 +19,8 @@ from dataclasses import dataclass, field
 
 from . import crypto, frame
 
-DEFAULT_HEARTBEAT = 5.0        # §7 心跳间隔
-DEFAULT_MISS = 3               # 连续 3 次未应答判死
+DEFAULT_HEARTBEAT = 1.5       # §7 心跳间隔：1.5s 而非 5s，为了满足「断网 5s 内恢复」
+DEFAULT_MISS = 2              # 2 次未应答 = 3s 判死，加首档退避 1s 约 4s 恢复
 
 
 @dataclass
@@ -207,12 +207,23 @@ class Link:
     # ---------------------------------------------------------------- 心跳
 
     def _hb_loop(self) -> None:
+        """心跳与判死。
+
+        检查周期固定 0.2s 而不是等于心跳间隔：若每 1.5s 才查一次，判死最多
+        会晚 1.5s 触发（idle 3.0 恰好不满足 >3.0，要等下一轮 4.5s 才发现），
+        加上退避就超过「5s 恢复」的验收线。0.2s 一查，判死落在 3.2s 内。
+        """
+        check = 0.2
+        next_beat = time.monotonic() + self._hb_interval
         while self._alive:
-            time.sleep(self._hb_interval)
+            time.sleep(check)
             if not self._alive:
                 break
-            idle = time.monotonic() - self._last_ack
+            now = time.monotonic()
+            idle = now - self._last_ack
             if idle > self._hb_interval * self._hb_miss:
                 self.close(f"心跳超时 {idle:.1f}s 无应答")
                 break
-            self.send(frame.HEARTBEAT)
+            if now >= next_beat:
+                self.send(frame.HEARTBEAT)
+                next_beat = now + self._hb_interval

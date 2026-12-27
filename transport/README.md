@@ -20,10 +20,12 @@ transport/
 │   ├── frame.py       帧信封（16 字节头）+ 消息类型 + 错误码
 │   ├── crypto.py      ECDH P-256 / HKDF / AES-256-GCM / Session
 │   ├── handshake.py   HELLO / PAIR_REQ / PAIR_RESP
-│   └── link.py        一条连接的三线程收发
-├── daemon.py          可跑的两侧 daemon（--listen / --connect）
-├── bench.py           P0 验收基准
-└── test_transport.py  24 个用例
+│   ├── link.py        一条连接的三线程收发
+│   └── reconnect.py   退避策略 + 持续拨号 + 持续受理
+├── daemon.py          可跑的两侧 daemon（--listen / --connect，自动重连）
+├── bench.py           P0 验收：吞吐与往返延迟
+├── chaos.py           P0 验收：断网恢复时间（可黑洞代理）
+└── test_transport.py  30 个用例
 ```
 
 ## 跑起来
@@ -34,11 +36,15 @@ cd transport
 # 单元测试
 python -m unittest test_transport -v
 
-# P0 验收（明文 / 加密各一轮，窗口 32）
+# P0 验收：吞吐与延迟（明文 / 加密各一轮，窗口 32）
 python bench.py
 python bench.py --n 3000 --size 1436     # MTU 尺寸
 
-# 起真 daemon，两端互连
+# P0 验收：断网恢复（黑洞代理模拟 Wi-Fi 掉线）
+python chaos.py
+python chaos.py --rounds 5 --encrypt
+
+# 起真 daemon，两端互连（默认断线自动重连）
 python daemon.py --listen 0.0.0.0:7801 --pin 123456
 python daemon.py --connect 127.0.0.1:7801 --pin 123456
 
@@ -59,9 +65,26 @@ python daemon.py --listen 0.0.0.0:7801 --plain
 | 明文 | 3000 × 1436B | 0 | 1.53 ms | 12.88 ms | 13.6 MiB/s |
 | 加密 | 3000 × 1436B | 0 | 2.07 ms | 2.94 ms | 16.8 MiB/s |
 
+断网恢复（经黑洞代理，模拟无 FIN 的链路中断）：
+
+| 模式 | 轮数 | 平均 | 最差 |
+|---|---|---|---|
+| 明文 | 3 | 2.96 s | 3.66 s |
+| 加密 | 3 | 2.93 s | 3.65 s |
+
 **这些数字只证明协议与实现自身没有浪费**，不代表真实 Wi-Fi 的端到端延迟——两端在同一台机器上，走的是 loopback。真机链路要两端对接才测得出来，那时会多出 Wi-Fi 往返与手机侧调度。
 
 加密相对明文的增量在 p50 上约 0.5～0.7 ms/包，AES-256-GCM 的开销就是这个量级，可以接受。
+
+## 断网恢复怎么测的
+
+不是「关掉 socket 看多久重连」——关 socket 会发 FIN，两端立刻就知道了，那测的是 TCP 感知，不是心跳判死。真实 Wi-Fi 掉线不会发任何 FIN，两端 socket 都安静地阻塞着。
+
+所以 `chaos.py` 里插了一个**可以黑洞的 TCP 代理**：静默期照常收数据但不转发，两端都察觉不到链路没了，只有心跳能发现。
+
+链路组成：`client → proxy → server`。黑洞时把当前这批隧道标记为丢弃，**新**连接不受影响，所以重连一次就能恢复。
+
+这个测法暴露了一个实现细节：心跳线程原来每 1.5 s 才检查一次，判死最多晚 1.5 s 触发（`idle 3.0` 恰好不满足 `> 3.0`，要等下一轮 4.5 s），加上退避就超过 5 s 验收线。改成固定 0.2 s 检查周期后，判死落在 3.2 s 内。
 
 ## 三个设计点
 
@@ -84,8 +107,8 @@ python daemon.py --listen 0.0.0.0:7801 --plain
 
 | 项 | 说明 |
 |---|---|
-| 重连与退避 | 协议 §7 写了 1/2/4/8/30s，`daemon.py` 现在是连一次就退出 |
-| 持久会话密钥 | 配对结果应存 `/data/local/androidshare/session.key`（0600），现在每次重连都重新配对 |
-| 多平板会话隔离 | 协议 §9 的待定项，现在一个 server 只接一个 client |
+| 持久会话密钥 | 配对结果应存 `/data/local/androidshare/session.key`（0600）。现在每次重连都要重新配一次（用同一 PIN，无需用户干预） |
+| 多平板会话隔离 | 协议 §9 的待定项，现在一个 server 只服务一个 client |
 | `DATA` 载荷的 MTU 分片 | 现在 `DATA` 里放整包 IP，超过 MTU 由内核或上层处理，协议未定义分片 |
+| 网络状态回调 | Android 上 `ConnectivityManager` 能在 Wi-Fi 断开瞬间就通知，比等心跳快得多；PC 侧没有对应机制，只能靠心跳 |
 | Android 实现 | 见 `core/kotlin/`，那部分还没编译验证 |
