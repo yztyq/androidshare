@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>安卓互联 · 主界面（手机竖屏 3x）</title>
+<!--
+  视觉稿规格：1080 × 2400 px，对应 360dp × 800dp @3x
+  所有 px 数值 ÷3 即得 dp / sp，实现时按 sp 标注
+-->
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; -webkit-font-smoothing:antialiased; }
+  html, body { width:1080px; height:2400px; overflow:hidden; }
+  body {
+    background:#F2F3F5;
+    font-family:"Microsoft YaHei","PingFang SC","Source Han Sans SC",sans-serif;
+    color:#1A1A1A;
+    padding:0 48px;
+    display:flex; flex-direction:column;
+  }
+
+  /* ---------- 顶部标题 ---------- */
+  .topbar { display:flex; align-items:center; justify-content:space-between; padding-top:96px; }
+  .title { font-size:90px; font-weight:700; letter-spacing:2px; }          /* 30sp */
+  .icon-btn { width:108px; height:108px; border-radius:50%; background:#FFFFFF;
+              display:flex; align-items:center; justify-content:center; }
+  .subtitle { margin-top:20px; font-size:48px; color:#9AA0A6; letter-spacing:.5px; }  /* 16sp */
+
+  /* ---------- 分组标题 ---------- */
+  .group-label { font-size:48px; color:#9AA0A6; margin:40px 0 26px 14px; letter-spacing:.5px; }
+
+  /* ---------- 设备信息卡 ---------- */
+  .card { background:#FFFFFF; border-radius:40px; }                        /* 13dp */
+  .info-card { padding:6px 0; }
+  .row { display:flex; align-items:center; justify-content:space-between;
+         height:160px; padding:0 48px; position:relative; }
+  .row + .row::before { content:""; position:absolute; top:0; left:48px; right:48px;
+                        height:2px; background:#F0F1F3; }
+  .row .k { font-size:54px; color:#8E9196; flex:none; }                    /* 18sp */
+  .row .v { flex:1; font-size:54px; font-weight:500; color:#1A1A1A; text-align:right; }
+  .row .v .muted { color:#9AA0A6; font-weight:400; }
+
+  /* ---------- 功能四宫格 ---------- */
+  .grid { display:grid; grid-template-columns:1fr 1fr; gap:30px; }
+  .tile { background:#FFFFFF; border-radius:40px; padding:48px 46px 46px 46px;
+          height:450px; display:flex; flex-direction:column; }
+  .tile .head { display:flex; align-items:flex-start; justify-content:space-between; }
+  .tile .ico { width:140px; height:140px; border-radius:40px;
+               display:flex; align-items:center; justify-content:center; }
+  .ico.on  { background:#EEF4FF; }
+  .ico.off { background:#F4F5F7; }
+  .dot { width:24px; height:24px; border-radius:50%; margin-top:18px; }
+  .dot.on  { background:#0A6CFF; box-shadow:0 0 0 12px rgba(10,108,255,.10); }
+  .dot.off { background:#D9DCE1; }
+  .tile .name { font-size:60px; font-weight:600; margin-top:auto; letter-spacing:.5px; } /* 20sp */
+  .tile .desc { font-size:44px; color:#9AA0A6; margin-top:18px; }          /* 15sp */
+  .tile .desc.on { color:#0A6CFF; }
+
+  /* ---------- 底部 ---------- */
+  .footer { margin-top:auto; padding:0 0 56px 14px; }
+  .footer div { font-size:42px; color:#B0B4BA; line-height:66px; letter-spacing:.5px; }
+</style>
+</head>
+<body>
+
+  <div class="topbar">
+    <div class="title">安卓互联</div>
+    <div class="icon-btn">
+      <svg width="52" height="52" viewBox="0 0 24 24" fill="none" stroke="#1A1A1A" stroke-width="1.9" stroke-linecap="round">
+        <circle cx="12" cy="12" r="3.2"/>
+        <path d="M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.6 1.6 0 0 0-1.8-.3 1.6 1.6 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1A1.6 1.6 0 0 0 9 19.4a1.6 1.6 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.6 1.6 0 0 0 .3-1.8 1.6 1.6 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1A1.6 1.6 0 0 0 4.6 9a1.6 1.6 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.6 1.6 0 0 0 1.8.3H9a1.6 1.6 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.6 1.6 0 0 0 1 1.5 1.6 1.6 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.6 1.6 0 0 0-.3 1.8V9a1.6 1.6 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.6 1.6 0 0 0-1.5 1z"/>
+      </svg>
+    </div>
+  </div>
+
+  <div class="subtitle">通信共享 · 已连接红魔 11 Pro+</div>
+
+  <div class="group-label">设备信息</div>
+
+  <div class="card info-card">
+    <div class="row"><span class="k">当前设备</span><span class="v">平板 <span class="muted">· OPD2601</span></span></div>
+    <div class="row"><span class="k">系统版本</span><span class="v">ColorOS 17.0.1.201</span></div>
+    <div class="row"><span class="k">平台</span><span class="v">联发科 MT6897</span></div>
+    <div class="row"><span class="k">内核版本</span><span class="v">5.15.153</span></div>
+  </div>
+
+  <div class="group-label">共享功能</div>
+
+  <div class="grid">
+
+    <div class="tile">
+      <div class="head">
+        <div class="ico on">
+          <svg width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="#0A6CFF" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M5 12.5a10 10 0 0 1 14 0"/>
+            <path d="M8.5 16a5.5 5.5 0 0 1 7 0"/>
+            <circle cx="12" cy="19.5" r="1.4" fill="#0A6CFF" stroke="none"/>
+          </svg>
+        </div>
+        <div class="dot on"></div>
+      </div>
+      <div class="name">网络共享</div>
+      <div class="desc on">已连接 · 4.2 MB/s</div>
+    </div>
+
+    <div class="tile">
+      <div class="head">
+        <div class="ico off">
+          <svg width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="#9AA0A6" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M6.5 3.5h3l1.6 4-2.1 1.6a12.5 12.5 0 0 0 5.9 5.9l1.6-2.1 4 1.6v3a2 2 0 0 1-2.2 2A16.5 16.5 0 0 1 4.5 5.7 2 2 0 0 1 6.5 3.5z"/>
+          </svg>
+        </div>
+        <div class="dot off"></div>
+      </div>
+      <div class="name">通话共享</div>
+      <div class="desc">需在手机侧授权</div>
+    </div>
+
+    <div class="tile">
+      <div class="head">
+        <div class="ico on">
+          <svg width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="#0A6CFF" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3.5 5.5a2 2 0 0 1 2-2h13a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/>
+            <path d="M8.5 8.5h7M8.5 12h4.5"/>
+          </svg>
+        </div>
+        <div class="dot on"></div>
+      </div>
+      <div class="name">短信共享</div>
+      <div class="desc on">最近同步 2 分钟前</div>
+    </div>
+
+    <div class="tile">
+      <div class="head">
+        <div class="ico off">
+          <svg width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="#9AA0A6" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="2.5" y="4.5" width="19" height="12.5" rx="2"/>
+            <path d="M8.5 21h7M12 17v4"/>
+            <path d="M7 9.5l3 2.5-3 2.5"/>
+          </svg>
+        </div>
+        <div class="dot off"></div>
+      </div>
+      <div class="name">投屏</div>
+      <div class="desc">未连接</div>
+    </div>
+
+  </div>
+
+  <div class="footer">
+    <div>作者：yztyq</div>
+    <div>谢明：AOSP · Google cuttlefish</div>
+  </div>
+
+</body>
+</html>
