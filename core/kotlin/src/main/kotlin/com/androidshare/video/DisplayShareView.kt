@@ -28,6 +28,10 @@ class DisplayShareView @JvmOverloads constructor(
             field = value
             assembler = null
             cachedEntry = null
+            // 接真机时 config 来自网络（VIDEO_CONFIG），一定晚于 surfaceCreated；
+            // 只靠 surfaceChanged 建解码器会永远等不到那一次回调，画面就一直是黑的。
+            // post 一下是因为 config 通常在网络线程设置，别在这儿碰 SurfaceView。
+            if (value != null) post { rebuildDecoder() }
         }
 
     /** 触摸 / 按键的回流字节（CSHR INPUT 载荷），直接丢给传输层。 */
@@ -81,10 +85,22 @@ class DisplayShareView @JvmOverloads constructor(
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-        val cfg = config ?: return
         surfaceReady = true
+        rebuildDecoder()
+    }
+
+    /**
+     * config 与 surface 谁先到都有可能：自环 demo 里 surface 先，真机接网络时 config 先。
+     * 两边都到齐才建解码器，谁后到谁触发这一次。
+     */
+    private fun rebuildDecoder() {
+        val cfg = config ?: return
+        if (!surfaceReady) return
+        val surf = holder.surface
+        if (surf == null || !surf.isValid) return
+
         decoder?.release()
-        decoder = VideoDecoder(cfg, holder.surface) {
+        decoder = VideoDecoder(cfg, surf) {
             assembler?.flush()?.let { onKeyframeReq?.invoke(it) }
         }
         decoder?.start(cachedEntry)
