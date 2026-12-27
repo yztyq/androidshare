@@ -75,9 +75,9 @@ phone/app/                                # 手机侧（新建）
     mResponse->/* 对应回调 */(info); return Void(); }
 ```
 
-实际实现体写法不必从零想：直接抄 `libril/ril_service.cpp`（8478 行）里的同名方法，把中间「转给 C 接口」的那两行换成调 `*_bridge.cpp`。
+实际实现体写法不必从零想：直接抄 `third_party/platform_hardware_ril/libril/ril_service.cpp`（已入仓，8478 行）里的同名方法，把中间「转给 C 接口」的那两行换成调 `*_bridge.cpp`。**该文件覆盖 1.0 的全部 129 个方法**，1.1～1.6 的增量要另写。
 
-`hal/template-hidl/methods.md` 里给出了每个方法属于「照抄」还是「真实现」。
+方法是否照抄、是否真实现，以 `08-ril-methods.md` 的全量表为准（200 个方法，标注首版与 cpp 覆盖）。
 
 ### P0-3 平板侧：SIM 卡"插上"
 
@@ -141,11 +141,13 @@ phone/app/                                # 手机侧（新建）
 
 | 我们要写的 | 照抄/参考哪 | 改什么 |
 |---|---|---|
-| `RadioImpl_1_5.cpp` 171 个方法签名 | `radio/1.5/IRadio.hal` | 照抄签名 |
-| 方法体样板 | `libril/ril_service.cpp` | 把「转 C 接口」换成「调 bridge」 |
+| `RadioImpl_1_5.cpp` 171 个方法签名 | `third_party/platform_hardware_ril/radio-hal/IRadio-1.5.hal` | 照抄签名；全量表见 `08-ril-methods.md` |
+| 方法体样板 | `third_party/platform_hardware_ril/libril/ril_service.cpp`（已入仓，8478 行，覆盖 1.0 全部 129 个方法） | 把「转 C 接口」换成「调 bridge」 |
 | `sim_bridge.cpp` | `sim_service.cpp` 的 handler 签名 | 把 `Client&` 换成帧回调 |
 | `sms_bridge.cpp` | `sms_service.cpp` + `pdu_parser.cpp` | PDU 直接透传，不重新编码 |
 | `net_bridge.cpp` | `network_service.cpp` | 状态查询类直接复用 |
 | `call_bridge.cpp` | `call_service.cpp` | 仅保留状态机，不做音频 |
 | `tcp_link.cpp` | `channel_monitor.cpp` 的读取循环 | fd 换成 socket，删 vsock 逻辑 |
 | manifest 片段 | 任意厂商 `android.hardware.radio@1.5-service.xml` | 改 fqname 与实例名 |
+
+> 注意：`ril_service.cpp` 只实现到 **1.0** 基类。1.1～1.6 的 71 个增量方法在该文件中**没有实现**，需要直接按 `.hal` 声明写。别指望整份抄。

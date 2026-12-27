@@ -44,3 +44,8 @@ Thumbs.db
 .secrets
 keys/
 !prebuilt/
+
+# ── 投屏验证样本与 Python 缓存（由 make_sample.py 生成） ──
+*.cshr
+__pycache__/
+*.pyc

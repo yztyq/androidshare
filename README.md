@@ -102,7 +102,7 @@ androidshare/
 │   └── cuttlefish-modem-simulator/   上游 modem 模拟器源码（Apache-2.0，原样引入）
 ├── core/
 │   ├── cpp/            共用：帧编解码、加密（HAL 和 transport 用）
-│   └── kotlin/         共用：同上（手机侧 App 用）
+│   └── kotlin/         共用：同上（手机侧 App 用）；含投屏解码与输入回流
 ├── hal/
 │   ├── template-hidl/  radio HAL 骨架 + 方法矩阵（HIDL 版，可直接移植）
 │   └── mtk-hidl/       MTK 具体实现（第一台设备目标）
@@ -110,7 +110,9 @@ androidshare/
 ├── phone/app/          手机侧宿主 App（priv-app）
 ├── devices/
 │   └── tb375fc/        设备专属：sepolicy、init rc、屏蔽清单
-└── tools/              构建与部署脚本
+└── tools/
+    ├── device-check.sh 设备准入自查
+    └── display-check/  投屏分片/重组验证（PC 侧，无依赖）
 ```
 
 **每新增一台设备，只需写 `devices/<机型>/` 这一层。** 其余全部复用。
@@ -158,6 +160,11 @@ androidshare/
 ```bash
 # 设备自查（判断目标设备属于哪一档）
 bash tools/device-check.sh <serial>
+
+# 投屏分片/重组验证（只需 Python 3.8+，不必等真机）
+cd tools/display-check
+python make_sample.py && python replay.py sample.cshr
+python -m unittest test_assembler -v
 ```
 
 ---
