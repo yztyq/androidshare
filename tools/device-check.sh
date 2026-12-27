@@ -42,7 +42,7 @@ sh_() { $ADB shell "$@" 2>/dev/null; }
 hr() { printf '%s\n' "------------------------------------------------------------"; }
 
 echo
-echo "RilBridge 设备自查   角色=$ROLE"
+echo "安卓互联 RilBridge 设备自查   角色=$ROLE"
 hr
 
 # ── 基本信息 ──
