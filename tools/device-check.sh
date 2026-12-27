@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# device-check.sh — 判断一台 Android 设备属于 ComShare 哪一档
+# device-check.sh — 判断一台 Android 设备属于 RilBridge 哪一档
 #
 # 用法:
 #   ./device-check.sh                 # 用当前唯一的 adb 设备
@@ -42,7 +42,7 @@ sh_() { $ADB shell "$@" 2>/dev/null; }
 hr() { printf '%s\n' "------------------------------------------------------------"; }
 
 echo
-echo "ComShare 设备自查   角色=$ROLE"
+echo "RilBridge 设备自查   角色=$ROLE"
 hr
 
 # ── 基本信息 ──
