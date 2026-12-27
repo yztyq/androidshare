@@ -7,6 +7,7 @@ import android.os.Looper
 import android.util.Log
 import android.widget.FrameLayout
 import android.widget.TextView
+import com.androidshare.share.ShareMsg
 import com.androidshare.transport.CshrFrame
 import com.androidshare.transport.CshrServer
 import com.androidshare.video.Cshr
@@ -39,6 +40,14 @@ class ReceiverActivity : Activity() {
     @Volatile private var connected = false
 
     @Volatile private var peer = ""
+
+    // 通信共享：这三行文字现在只是把收到的状态摊在状态栏上，够验证链路；
+    // 正式 UI 会换成四宫格里的通话/短信页（design/ui-home.png）
+    @Volatile private var simText = "SIM 未同步"
+    @Volatile private var callText = ""
+    @Volatile private var smsText = ""
+
+    private var reqSeq = 1
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -97,6 +106,10 @@ class ReceiverActivity : Activity() {
             connected = true
             peer = name
             setStatus("已连接 $name，等 VIDEO_CONFIG…")
+            // 连上就要一次全量：SIM / 信号 / 当前通话 / 最近短信
+            val id = reqSeq++
+            server?.send(CshrFrame.RIL_REQ, ShareMsg.encodeSync(ShareMsg.Sync(id)))
+            Log.i(TAG, "已发 SYNC reqId=$id")
         }
 
         override fun onClientDisconnected(reason: String) {
@@ -122,9 +135,83 @@ class ReceiverActivity : Activity() {
 
                 CshrFrame.INPUT -> { /* 平板侧不发输入，忽略 */ }
 
+                CshrFrame.RIL_IND -> handleIndication(frame.payload)
+
+                CshrFrame.RIL_RESP -> {
+                    val r = runCatching { ShareMsg.decodeResult(frame.payload) }.getOrNull()
+                    if (r != null) {
+                        Log.i(TAG, "应答 reqId=${r.reqId} op=0x${r.reqOp.toString(16)} " +
+                            if (r.ok) "成功" else "失败：${r.err}")
+                        if (!r.ok) setStatus("操作失败：${r.err}")
+                    } else {
+                        Log.w(TAG, "RIL_RESP 解析失败 ${frame.payload.size} 字节")
+                    }
+                }
+
                 else -> Log.d(TAG, "收到 ${frame.typeName()} ${frame.payload.size} 字节")
             }
         }
+    }
+
+    // ------------------------------------------------------------ 通信共享
+
+    /**
+     * 手机推来的状态。这里只落变量、不碰 View —— 它跑在连接的读线程上，
+     * 碰 View 就是 CalledFromWrongThreadException。
+     *
+     * 解析失败一律吞掉并记账：一条坏包不能让受理循环停下来。
+     */
+    private fun handleIndication(p: ByteArray) {
+        runCatching {
+            when (ShareMsg.opOf(p)) {
+                ShareMsg.OP_SIM -> {
+                    val v = ShareMsg.decodeSim(p)
+                    simText = buildString {
+                        append("SIM ").append(simStateName(v.simState)).append(' ')
+                        append(v.carrier.ifBlank { "(无运营商)" })
+                        append(" 信号").append(v.signalLevel).append("/4")
+                        if (v.number.isNotBlank()) append(' ').append(v.number)
+                    }
+                    Log.i(TAG, simText)
+                }
+
+                ShareMsg.OP_SIGNAL -> {
+                    val v = ShareMsg.decodeSignal(p)
+                    Log.i(TAG, "信号 ${v.level}/4 ${v.dBm}dBm")
+                }
+
+                ShareMsg.OP_CALL -> {
+                    val v = ShareMsg.decodeCall(p)
+                    callText = when (v.state) {
+                        ShareMsg.CALL_RINGING ->
+                            "来电 " + v.displayName.ifBlank { v.number.ifBlank { "未知号码" } }
+                        ShareMsg.CALL_OFFHOOK ->
+                            "通话中 ${v.number} ${v.durationMs / 1000}s"
+                        else -> ""
+                    }
+                    Log.i(TAG, "通话：${if (callText.isEmpty()) "空闲" else callText}")
+                }
+
+                ShareMsg.OP_SMS -> {
+                    val v = ShareMsg.decodeSms(p)
+                    smsText = "${v.address}：${v.body}"
+                    Log.i(TAG, "短信 $smsText")
+                }
+
+                else -> Log.w(TAG, "未知 IND op=0x${ShareMsg.opOf(p).toString(16)}")
+            }
+        }.onFailure { Log.w(TAG, "IND 解析失败：$it") }
+    }
+
+    private fun simStateName(s: Int): String = when (s) {
+        1 -> "无卡"
+        2 -> "PIN 锁定"
+        3 -> "PUK 锁定"
+        5 -> "就绪"
+        6 -> "已关机"
+        7 -> "已从网络注销"
+        8 -> "永久禁用"
+        else -> "状态$s"
     }
 
     // ------------------------------------------------------------ 状态栏
@@ -141,8 +228,20 @@ class ReceiverActivity : Activity() {
             val mbps = db * 8 / 1e6
             val head = if (connected) "已连接 ${if (peer.isEmpty()) "" else peer}" else "未连接"
             val dec = view.decoderStats ?: "无解码器"
-            status.text = "$head   帧 $nowFrames (${df} fps)   ${"%.2f".format(mbps)} Mbps\n" +
-                "解码 $dec   端口 $PORT"
+            val tel = buildString {
+                append(simText)
+                if (callText.isNotEmpty()) append("   ").append(callText)
+            }
+            status.text = buildString {
+                append(head).append("   帧 ").append(nowFrames)
+                append(" (").append(df).append(" fps)   ")
+                append("%.2f".format(mbps)).append(" Mbps")
+                append('\n').append("解码 ").append(dec).append("   端口 ").append(PORT)
+                append('\n').append(tel)
+                if (smsText.isNotEmpty()) {
+                    append('\n').append("最近短信 ").append(smsText.take(60))
+                }
+            }
             main.postDelayed(this, 1000)
         }
     }

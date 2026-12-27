@@ -60,6 +60,44 @@ class CaptureActivity : Activity() {
         pendingHost = host
         pendingPort = port
 
+        // 通信共享的权限先要一遍。只问一次：被拒之后还反复弹窗，用户会以为程序坏了，
+        // 而 PhoneTelephony 内部每处都自带权限检查，缺权限只是对应功能降级。
+        if (!permAsked && !permsGranted()) {
+            permAsked = true
+            @Suppress("DEPRECATION")
+            requestPermissions(PhoneTelephony.PERMISSIONS, REQ_PERMS)
+            return
+        }
+
+        goCapture()
+    }
+
+    private fun permsGranted(): Boolean = PhoneTelephony.PERMISSIONS.all {
+        checkSelfPermission(it) == android.content.pm.PackageManager.PERMISSION_GRANTED
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != REQ_PERMS) return
+
+        val missing = PhoneTelephony.PERMISSIONS.filter {
+            checkSelfPermission(it) != android.content.pm.PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isEmpty()) {
+            setStatus("通信权限已齐，继续投屏授权")
+        } else {
+            // 短信/通话这些被拒，投屏照样能用，别在这里拦死
+            setStatus("缺 ${missing.size} 项权限，相关功能会降级：\n" +
+                missing.joinToString("、") { it.substringAfterLast('.') })
+        }
+        goCapture()
+    }
+
+    private fun goCapture() {
         val mpm = getSystemService(MediaProjectionManager::class.java)
         @Suppress("DEPRECATION")
         startActivityForResult(mpm.createScreenCaptureIntent(), REQ_CAPTURE)
@@ -93,11 +131,15 @@ class CaptureActivity : Activity() {
     companion object {
         private const val TAG = "AndroidShareCap"
         private const val REQ_CAPTURE = 1001
+        private const val REQ_PERMS = 1002
 
         // PC 侧 tools/display-check/recv.py 的默认端口
         private const val DEFAULT_PORT = 7301
 
         private var pendingHost = ""
         private var pendingPort = DEFAULT_PORT
+
+        /** 权限只问一次，跨 Activity 重建保留。 */
+        private var permAsked = false
     }
 }

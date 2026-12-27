@@ -45,6 +45,7 @@ class ScreenCaptureService : Service() {
 
     private var link: CshrLink? = null
     private var encoder: ScreenEncoder? = null
+    private var telephony: PhoneTelephony? = null
     private var projection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var cfg: VideoConfig? = null
@@ -116,7 +117,8 @@ class ScreenCaptureService : Service() {
             host = host,
             port = port,
             deviceName = "${Build.MANUFACTURER} ${Build.MODEL}",
-            caps = 0,
+            // 声明能提供短信与语音，平板据此决定四宫格里哪几个可用
+            caps = CshrFrame.CAP_SMS or CshrFrame.CAP_VOICE,
             listener = linkListener,
         ).also { it.start() }
 
@@ -163,6 +165,12 @@ class ScreenCaptureService : Service() {
 
         updateNotification("正在投屏到 $host:$port")
         Log.i(TAG, "采集已启动")
+
+        // 4. 通信共享与投屏共用同一条链路：投屏只管画面，RIL 信令走同一个 socket
+        telephony = PhoneTelephony(
+            ctx = this,
+            sink = { type, payload -> link?.send(type, payload) ?: false },
+        ).also { it.start() }
     }
 
     private val linkListener = object : CshrLink.Listener {
@@ -189,6 +197,11 @@ class ScreenCaptureService : Service() {
                     encoder?.requestKeyFrame()
                 }
                 CshrFrame.INPUT -> Log.d(TAG, "收到输入回流 ${frame.payload.size} 字节")
+                CshrFrame.RIL_REQ -> {
+                    val t = telephony
+                    if (t == null) Log.w(TAG, "收到 RIL 请求但通信共享未启动")
+                    else t.onRequest(frame.payload)
+                }
                 CshrFrame.HEARTBEAT -> { /* 心跳由 CshrLink 内部回 ACK */ }
                 else -> Log.d(TAG, "收到 ${frame.typeName()} ${frame.payload.size} 字节")
             }
@@ -205,6 +218,9 @@ class ScreenCaptureService : Service() {
 
     private fun stopAll(reason: String) {
         Log.i(TAG, "停止采集：$reason")
+
+        telephony?.stop()
+        telephony = null
 
         virtualDisplay?.release()
         virtualDisplay = null
