@@ -85,6 +85,10 @@ class ReceiverActivity : Activity() {
     }
 
     private fun startServer() {
+        // 已经有 server 就别再 bind 一次：同端口第二次 bind 一定 EADDRINUSE，
+        // 而旧的那份还在正常服务，白白把状态栏打成"监听失败"。
+        if (server != null) return
+
         // ServerSocket.bind 属于网络操作，放主线程会撞 NetworkOnMainThreadException。
         // 内部受理循环自己有线程，这里绑完就能返回。
         Thread({

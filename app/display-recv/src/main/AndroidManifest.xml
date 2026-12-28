@@ -7,10 +7,17 @@
 
     <!-- 全屏投屏视图，入口从 app/home 的「投屏」卡片进 -->
     <application>
+        <!--
+            launchMode=singleTask：主界面「投屏」卡重复点会再发一次 Intent，
+            standard 会叠一个新实例、两个实例抢同一个端口 ——
+            第二个必然 bind 失败 EADDRINUSE，而旧实例还占着它。
+            单实例之后重复点只是 onNewIntent，端口只 bind 一次。
+        -->
         <activity
             android:name=".ReceiverActivity"
             android:configChanges="orientation|screenSize|keyboardHidden|screenLayout"
             android:exported="false"
+            android:launchMode="singleTask"
             android:screenOrientation="landscape" />
     </application>
 
