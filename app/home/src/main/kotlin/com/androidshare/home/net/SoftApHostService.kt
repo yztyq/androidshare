@@ -135,28 +135,45 @@ class SoftApHostService : Service() {
             .find(sh("ip -4 -o addr show $iface"))
             ?.groupValues?.get(1)
 
-    /** 白名单：FORWARD 最前面先放行目标 MAC，再把 wlan2 进来的其他流量全丢。 */
+    /**
+     * 白名单：FORWARD 链最前面先放行目标 MAC，再把 ap 进来的其他流量全丢。
+     *
+     * 顺序必须显式指定位置。`iptables -I` 是插到链首，若按「回程 ACCEPT → MAC ACCEPT → DROP」
+     * 依次插入，结果是 [DROP, MAC, ACCEPT] —— DROP 跑到第一位，白名单设备照样被丢。
+     * 所以固定成：位置 1 = MAC ACCEPT，位置 2 = 其余 DROP，位置 3 = 回程 ACCEPT。
+     */
     private fun applyWhitelist(iface: String, mac: String) {
         clearWhitelist(iface)
         if (mac.isBlank()) {
             Log.i(TAG, "白名单为空，不限制客户端")
             return
         }
-        // 回程先放开，否则白名单设备能出去但收不到回包
-        sh("iptables -I FORWARD -o $iface -j ACCEPT")
-        sh("iptables -I FORWARD -i $iface -m mac --mac-source $mac -j ACCEPT")
-        sh("iptables -I FORWARD -i $iface -j DROP")
+        sh("iptables -I FORWARD 3 -o $iface -j ACCEPT")
+        sh("iptables -I FORWARD 2 -i $iface -j DROP")
+        sh("iptables -I FORWARD 1 -i $iface -m mac --mac-source $mac -j ACCEPT")
         allowedMac = mac
         whitelistApplied = true
         Log.i(TAG, "白名单已生效：$mac，其余 $iface 流量丢弃")
     }
 
+    /**
+     * 清掉本服务留下的白名单规则。
+     *
+     * 不能靠内存标志：进程重启后 `whitelistApplied` 是 false，直接 return 的话，
+     * 上一轮写进内核的旧 MAC 规则会一直留着 —— 实测把白名单改成假 MAC 之后，
+     * 旧的真相 MAC 规则仍在表里、平板照样上网。所以每次按 `iptables -S` 的实际
+     * 内容回删，只删形状完全对得上的，不碰 vendor 规则。
+     */
     private fun clearWhitelist(iface: String) {
-        if (!whitelistApplied) return
+        val dump = sh("iptables -S FORWARD")
+        Regex("""-A FORWARD -i $iface -m mac --mac-source (\S+) -j ACCEPT""")
+            .findAll(dump)
+            .map { it.groupValues[1] }
+            .toList()
+            .forEach { mac ->
+                sh("iptables -D FORWARD -i $iface -m mac --mac-source $mac -j ACCEPT")
+            }
         repeat(3) { sh("iptables -D FORWARD -i $iface -j DROP") }
-        if (allowedMac.isNotBlank()) {
-            repeat(3) { sh("iptables -D FORWARD -i $iface -m mac --mac-source $allowedMac -j ACCEPT") }
-        }
         repeat(3) { sh("iptables -D FORWARD -o $iface -j ACCEPT") }
         allowedMac = ""
         whitelistApplied = false
@@ -206,8 +223,11 @@ class SoftApHostService : Service() {
         // 先掐掉看护线程，再关热点：反过来的话看护线程会把刚关掉的热点又拉起来。
         worker.shutdownNow()
         val iface = apIface
-        if (iface != null) clearWhitelist(iface)
-        sh("cmd wifi stop-softap")
+        // 清理丢到独立线程：onDestroy 跑在主线程，同步执行一串 iptables 会直接 ANR。
+        Thread {
+            if (iface != null) clearWhitelist(iface)
+            sh("cmd wifi stop-softap")
+        }.start()
         super.onDestroy()
     }
 

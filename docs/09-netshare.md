@@ -121,10 +121,33 @@ iptables -I FORWARD -i <ap> -j DROP
 ```
 
 顺序很关键：回程先放开，否则白名单设备能出去但收不到回包。
-`clientMac` 为空时不做限制（便于首次联调）；关闭服务时按记录的 MAC 精确回删。
+`clientMac` 为空时不做限制（便于首次联调）；关闭服务时按实际规则回删。
+
+这两处都踩过坑，都是「规则看似写了、其实没起作用」：
+
+1. **`-I` 的插入顺序会把 DROP 顶到第一位**。依次执行 `-I -o ACCEPT`、`-I -i MAC ACCEPT`、`-I -i DROP`，
+   因为是插到链首，最终顺序是 `[DROP, MAC, ACCEPT]` —— DROP 在最前，白名单设备一样被丢。
+   改成显式位置：位置 1 = MAC ACCEPT，位置 2 = 其余 DROP，位置 3 = 回程 ACCEPT。
+2. **清理不能靠内存标志**。第一版 `clearWhitelist()` 开头判断 `if (!whitelistApplied) return`，
+   而进程重启后这个标志是 false，于是上一轮写进内核的旧 MAC 规则一直留着。
+   实测把白名单换成假 MAC 之后，旧的真 MAC 规则还在表里、平板照样上网。
+   改成每次按 `iptables -S FORWARD` 的实际内容回删，只删形状对得上的。
+3. 清理动作在 `onDestroy` 里，而 `onDestroy` 跑在主线程 —— 同步跑一串 `iptables` 会 ANR，
+   所以丢到独立线程去做。
 
 注意：客户端 MAC 由系统按 SSID 随机化并持久化（实测同一台平板重连仍是 `2a:fb:b7:bb:f9:0f`），
 所以填一次就固定。SSID 依然可见 —— 这是折中，不是隐藏。
+
+### 白名单实测（两分支都验过）
+
+| 场景 | 规则表 | 结果 |
+|---|---|---|
+| `clientMac` = 平板真 MAC | `MAC 2a:fb:b7:bb:f9:0f` ACCEPT 命中 65 包，DROP 0 包 | 平板 `ping 8.8.8.8` 3/3、域名 2/2，0% 丢包 |
+| `clientMac` = 假 MAC `aa:bb:cc:dd:ee:ff` | 旧真 MAC 规则被自动清掉，只剩假 MAC（0 包）；DROP 命中 **24 包 / 1440 字节** | 平板照样关联上、拿到 `172.16.242.159`，但 `ping 8.8.8.8` **100% 丢包** |
+
+也就是说：**别人能连上 Wi-Fi，但拿不到任何转发** —— 在不隐藏 SSID 的前提下，这是能拿到的最好效果。
+
+顺带确认 `oem_fwd`、`fw_FORWARD` 两条厂商链都是空的，报文直穿，不会绕过 DROP。
 
 ## 五、实测数据
 
@@ -156,11 +179,12 @@ iptables -I FORWARD -i <ap> -j DROP
 - **掉线自愈**：手动 `cmd wifi stop-softap` 并把 NAT、`ip_forward` 一起清空，等 70 秒后
   热点、`ip_forward=1`、MASQUERADE 全部自动还原，平板 `ping 8.8.8.8` 恢复 3/3、0% 丢包
 - 关开关不再崩溃（`sleepQuietly` 之后未再出现 `InterruptedException` 崩溃记录）
+- **MAC 白名单两分支**：白名单内 0% 丢包；换成假 MAC 后旧规则被自动清理、DROP 命中 24 包、
+  平板关联正常但 100% 丢包
 - 两台设备 App 均需 Magisk 授权（`su` 要放行），否则 `cmd wifi` 里的 softap / connect-network 调不动，
   表现为「服务起来了但热点起不来」——这一条最容易误判成代码问题
 
 未验：
 
-- MAC 白名单规则写入后、非白名单设备是否真被 `DROP`（规则本身还没在真机跑过一轮）
 - 平板侧在「热点重开」瞬间的重连时序（本次是 70 秒窗口内完成，未逐秒观测）
 - 流量统计（`AppState.netDownBytes/netUpBytes` 有字段没人写）
