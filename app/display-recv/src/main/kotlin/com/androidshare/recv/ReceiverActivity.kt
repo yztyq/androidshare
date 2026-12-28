@@ -7,6 +7,7 @@ import android.os.Looper
 import android.util.Log
 import android.widget.FrameLayout
 import android.widget.TextView
+import com.androidshare.net.TunnelBus
 import com.androidshare.share.AppState
 import com.androidshare.share.ShareMsg
 import com.androidshare.transport.CshrFrame
@@ -118,6 +119,8 @@ class ReceiverActivity : Activity() {
             AppState.connected = true
             AppState.receiving = true
             setStatus("已连接 $name，等 VIDEO_CONFIG…")
+            // 隧道出口：网络共享借这条链路，连上即开通、断开即撤
+            TunnelBus.sender = { t, p -> server?.send(t, p) ?: false }
             // 连上就要一次全量：SIM / 信号 / 当前通话 / 最近短信
             val id = reqSeq++
             server?.send(CshrFrame.RIL_REQ, ShareMsg.encodeSync(ShareMsg.Sync(id)))
@@ -133,6 +136,7 @@ class ReceiverActivity : Activity() {
             connected = false
             AppState.connected = false
             AppState.receiving = false
+            TunnelBus.sender = null
             setStatus("断开：$reason，等重连…")
             // 画面留着最后一帧，不要清屏——清屏反而让人以为程序挂了
         }
@@ -166,6 +170,13 @@ class ReceiverActivity : Activity() {
                     } else {
                         Log.w(TAG, "RIL_RESP 解析失败 ${frame.payload.size} 字节")
                     }
+                }
+
+                CshrFrame.NET_OPEN, CshrFrame.NET_DATA,
+                CshrFrame.NET_CLOSE, CshrFrame.NET_DNS -> {
+                    val h = TunnelBus.onFrame
+                    if (h == null) Log.d(TAG, "收到 ${frame.typeName()} 但隧道未开")
+                    else h(frame.type, frame.payload)
                 }
 
                 else -> Log.d(TAG, "收到 ${frame.typeName()} ${frame.payload.size} 字节")

@@ -38,6 +38,13 @@ object AppState {
     /** 当前通话状态描述，空闲时为空串。 */
     @Volatile var callText = ""
 
+    /** 网络共享隧道是否已建立（平板侧）。 */
+    @Volatile var netSharing = false
+
+    /** 网络共享累计字节：平板收 / 平板发。 */
+    @Volatile var netDownBytes = 0L
+    @Volatile var netUpBytes = 0L
+
     /** 链路断开时清掉连接相关部分；最近一次的短信/通话文本刻意保留，免得界面突然变空。 */
     fun clearLink() {
         connected = false
@@ -45,5 +52,6 @@ object AppState {
         peerCaps = 0
         casting = false
         receiving = false
+        netSharing = false
     }
 }

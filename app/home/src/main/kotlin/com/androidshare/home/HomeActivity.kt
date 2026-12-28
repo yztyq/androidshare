@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.media.projection.MediaProjectionManager
+import android.net.VpnService
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -19,6 +20,7 @@ import android.widget.Toast
 import com.androidshare.R
 import com.androidshare.capture.PhoneTelephony
 import com.androidshare.capture.ScreenCaptureService
+import com.androidshare.home.net.TunnelVpnService
 import com.androidshare.recv.ReceiverActivity
 import com.androidshare.share.AppState
 import com.androidshare.transport.CshrFrame
@@ -87,9 +89,7 @@ class HomeActivity : Activity() {
         findViewById<View>(R.id.btn_settings).setOnClickListener { showSettings() }
 
         findViewById<View>(R.id.card_cast).setOnClickListener { onCastClick() }
-        findViewById<View>(R.id.card_net).setOnClickListener {
-            toast("网络共享还没做，先把投屏和通话短信跑通")
-        }
+        findViewById<View>(R.id.card_net).setOnClickListener { onNetClick() }
         findViewById<View>(R.id.card_call).setOnClickListener {
             if (AppState.callText.isNotEmpty()) toast(AppState.callText) else toast("暂无通话")
         }
@@ -130,8 +130,14 @@ class HomeActivity : Activity() {
             else -> "通信共享 · 未连接"
         }
 
-        // 网络共享还是空的，永远灰着，别假装能用
-        setFeature(iconNet, dotNet, subNet, false, "未实现")
+        // 网络共享：隧道开着、链路也在，两件事都真才点亮
+        val netOn = AppState.netSharing && AppState.connected
+        val netText = when {
+            !AppState.connected -> "需先连上手机"
+            AppState.netSharing -> "网络共享 · 已开启"
+            else -> "网络共享 · 未开启"
+        }
+        setFeature(iconNet, dotNet, subNet, netOn, netText)
 
         // 通话/短信"能不能用"从哪看，取决本机角色：
         //   发送端 = 拿我自己的 SIM 出去，看本机有没有 telephony；
@@ -252,6 +258,11 @@ class HomeActivity : Activity() {
     @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_VPN) {
+            if (resultCode == RESULT_OK) startTunnel()
+            else toast("没给 VPN 授权，网络共享用不了")
+            return
+        }
         if (requestCode != REQ_CAPTURE) return
         if (resultCode != RESULT_OK || data == null) {
             toast("已取消投屏授权")
@@ -272,6 +283,39 @@ class HomeActivity : Activity() {
                 .putExtra(ReceiverActivity.EXTRA_PORT, settings.port),
         )
         AppState.receiving = true
+    }
+
+    // ------------------------------------------------------------ 网络共享
+
+    /**
+     * 网络共享是平板借手机的数据出去。它必须排在链路之后：
+     * 隧道里所有帧都要走那条已经连上的 CSHR 连接，没连上就开隧道只是白建一个 tun。
+     */
+    private fun onNetClick() {
+        if (AppState.netSharing) {
+            stopService(Intent(this, TunnelVpnService::class.java))
+            AppState.netSharing = false
+            toast("网络共享已关闭")
+            return
+        }
+        if (!AppState.connected) {
+            toast("先连上手机，网络共享要借手机的数据")
+            return
+        }
+        val prep = VpnService.prepare(this)
+        if (prep != null) {
+            // 头一次系统要用户点「允许」，这一步没法跳过也没法代劳
+            @Suppress("DEPRECATION")
+            startActivityForResult(prep, REQ_VPN)
+            return
+        }
+        startTunnel()
+    }
+
+    private fun startTunnel() {
+        startForegroundService(Intent(this, TunnelVpnService::class.java))
+        toast("网络共享已开启")
+        Log.i(TAG, "起隧道服务")
     }
 
     // ------------------------------------------------------------ 设置
@@ -313,6 +357,7 @@ class HomeActivity : Activity() {
         private const val TAG = "AndroidShareHome"
         private const val REQ_CAPTURE = 1001
         private const val REQ_PERMS = 1002
+        private const val REQ_VPN = 1003
 
         /** 权限只问一次，跨 Activity 重建保留。 */
         private var permAsked = false
