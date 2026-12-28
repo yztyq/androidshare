@@ -38,6 +38,14 @@ object CshrFrame {
     const val VIDEO_FRAME = 0x41
     const val INPUT = 0x42
     const val KEYFRAME_REQ = 0x43
+
+    // ---- 网络共享（隧道）：平板把 tun 里的连接映射成流，手机按流号建真实 socket。
+    // 四条都不加密、不做认证，跑在已建立的 CSHR 链路里，安全边界由链路本身负责。
+    const val NET_OPEN = 0x50
+    const val NET_DATA = 0x51
+    const val NET_CLOSE = 0x52
+    const val NET_DNS = 0x53
+
     const val ERROR = 0x7F
 
     // ---- 错误码（§8）
@@ -82,6 +90,10 @@ object CshrFrame {
         VIDEO_FRAME -> "VIDEO_FRAME"
         INPUT -> "INPUT"
         KEYFRAME_REQ -> "KEYFRAME_REQ"
+        NET_OPEN -> "NET_OPEN"
+        NET_DATA -> "NET_DATA"
+        NET_CLOSE -> "NET_CLOSE"
+        NET_DNS -> "NET_DNS"
         ERROR -> "ERROR"
         else -> "0x%02X".format(t)
     }

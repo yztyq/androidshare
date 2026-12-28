@@ -24,6 +24,7 @@ import androidx.core.app.NotificationCompat
 import com.androidshare.video.Cshr
 import com.androidshare.video.VideoConfig
 import com.androidshare.video.VideoDecoder
+import com.androidshare.net.NetTunnel
 import com.androidshare.share.AppState
 import com.androidshare.transport.CshrFrame
 import com.androidshare.transport.CshrLink
@@ -47,6 +48,7 @@ class ScreenCaptureService : Service() {
     private var link: CshrLink? = null
     private var encoder: ScreenEncoder? = null
     private var telephony: PhoneTelephony? = null
+    private var netTunnel: NetTunnel? = null
     private var projection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var cfg: VideoConfig? = null
@@ -173,6 +175,15 @@ class ScreenCaptureService : Service() {
             ctx = this,
             sink = { type, payload -> link?.send(type, payload) ?: false },
         ).also { it.start() }
+
+        // 5. 网络共享出口：平板 tun 里每条 TCP 都从这里连出去，仍然复用这一条链路
+        netTunnel = NetTunnel(
+            sender = object : NetTunnel.Sender {
+                override fun sendFrame(type: Int, payload: ByteArray) =
+                    link?.send(type, payload) ?: false
+            },
+            log = { Log.i(TAG, "[网络] $it") },
+        )
     }
 
     private val linkListener = object : CshrLink.Listener {
@@ -211,6 +222,12 @@ class ScreenCaptureService : Service() {
                     if (t == null) Log.w(TAG, "收到 RIL 请求但通信共享未启动")
                     else t.onRequest(frame.payload)
                 }
+                CshrFrame.NET_OPEN, CshrFrame.NET_DATA,
+                CshrFrame.NET_CLOSE, CshrFrame.NET_DNS -> {
+                    val n = netTunnel
+                    if (n == null) Log.w(TAG, "收到 ${frame.typeName()} 但网络共享未启动")
+                    else n.onFrame(frame.type, frame.payload)
+                }
                 CshrFrame.HEARTBEAT -> { /* 心跳由 CshrLink 内部回 ACK */ }
                 else -> Log.d(TAG, "收到 ${frame.typeName()} ${frame.payload.size} 字节")
             }
@@ -231,6 +248,9 @@ class ScreenCaptureService : Service() {
 
         telephony?.stop()
         telephony = null
+
+        netTunnel?.shutdown()
+        netTunnel = null
 
         virtualDisplay?.release()
         virtualDisplay = null
