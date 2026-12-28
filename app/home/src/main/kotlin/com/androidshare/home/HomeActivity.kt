@@ -128,6 +128,7 @@ class HomeActivity : Activity() {
         btnPair.setOnClickListener { onPairClick() }
         btnBeacon = findViewById(R.id.btn_beacon)
         btnBeacon.setOnClickListener { onBeaconClick() }
+        findViewById<View>(R.id.btn_disconnect).setOnClickListener { disconnectAll() }
 
         // 这里只把"我能告诉别人什么"准备好，不开广播、不开监听。
         // 没配对之前蓝牙、热点、Wi-Fi 一概不碰——配对这台机器单独就能完成，
@@ -283,6 +284,34 @@ class HomeActivity : Activity() {
         findViewById<TextView>(R.id.peer_version).text = if (paired) pairStore.peerVersion else "—"
         findViewById<TextView>(R.id.peer_platform).text = if (paired) pairStore.peerPlatform else "—"
         findViewById<TextView>(R.id.peer_kernel).text = if (paired) pairStore.peerKernel else "—"
+        findViewById<View>(R.id.btn_disconnect).visibility = if (paired) View.VISIBLE else View.GONE
+    }
+
+    // ------------------------------------------------------------ 断开连接
+
+    /**
+     * 一键断掉当前链路：先把跑在这条链路上的服务停掉，再收通道，最后撤网段。
+     *
+     * 顺序不能反——先断网段的话，采集/投屏服务会在断网瞬间疯狂重连，
+     * 日志里会刷一片失败，看起来像"连不上"而不是"我主动断的"。
+     * 配对关系保留：断开的是连接，不是这份信任，下次还能直接用。
+     */
+    private fun disconnectAll() {
+        stopService(ScreenCaptureService.stopIntent(this))
+        stopService(MirrorService.stopIntent(this))
+        startService(LinkService.stopIntent(this))
+        stopService(Intent(this, SoftApHostService::class.java))
+        stopService(Intent(this, SoftApClient::class.java))
+        stopService(Intent(this, P2pHostService::class.java))
+        stopService(Intent(this, P2pClient::class.java))
+
+        settings.wantChannel = false
+        AppState.netSharing = false
+        AppState.casting = false
+        AppState.clearLink()
+        toast("已断开连接")
+        Log.i(TAG, "用户点了断开连接，链路与相关服务全部收掉")
+        refresh()
     }
 
     private fun setFeature(
