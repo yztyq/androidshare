@@ -789,9 +789,9 @@ class HomeActivity : Activity() {
         val intent = ScreenCaptureService.startIntent(
             this, resultCode, data, settings.host, settings.port,
         )
-        // 投屏和通信共享跑的是同一套协议、同一个端口：只连不采的链路先让位，
-        // 否则平板侧 CshrServer 上会挂两条连接，帧和 RIL 请求分到哪条说不清。
-        startService(LinkService.stopIntent(this))
+        // 投屏和通信共享各跑一条 CSHR 连接，平板侧 [CshrServer] 按连接分别受理，
+        // 谁断了只影响谁。以前为了"平板只能挂一条"把只连不采的链路停掉，结果一开
+        // 投屏通话短信就跟着断——现在不用让位了，两条并行。
         startService(intent)
         AppState.casting = true
         toast("开始投屏到 ${settings.host}:${settings.port}")

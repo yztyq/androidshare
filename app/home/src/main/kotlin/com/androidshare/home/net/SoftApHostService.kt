@@ -110,6 +110,10 @@ class SoftApHostService : Service() {
                 LinkService.reconnect(this, picked.first, s.port)
             }
             AppState.peerIp = picked.first
+            // 地址也落进设置：App 进程重启后 AppState 就是空的，而投屏卡片、采集服务
+            // 都从 settings.host 取地址。只记在内存里，重开一次 App 就会退化成
+            // "热点开着、平板连着，点投屏却提示等对端"。
+            if (s.host != picked.first) s.host = picked.first
 
             // 用户点过卡片就一直算"想连"：对端晚一点接进来也照样能自动连上，
             // 不用人回到首页再点一次。LinkService 自己会忽略重复启动。
@@ -266,11 +270,19 @@ class SoftApHostService : Service() {
     /**
      * ARP 表里客户端的 (IP, MAC)。
      *
-     * `ip neigh show` 一行长这样：`172.16.242.159 dev wlan2 lladdr 2a:fb:... REACHABLE`，
+     * 两种输出都要认：`ip neigh show dev wlan2` 的行里**不带** `dev` 字段
+     * （`10.108.235.184 lladdr 56:01:... REACHABLE`），而 `ip neigh show` 全量输出
+     * 带（`... dev wlan2 lladdr ...`）。原来只认带 `dev` 的写法，结果限定接口查出来的
+     * 行一条都匹配不上，`AppState.peerIp` 永远是空 —— 表现成"热点明明开好了、平板
+     * 也接进来了，界面却一直提示等对端，点投屏也不动"。
+     *
      * 失败态（FAILED/INCOMPLETE）的行没有 lladdr，正则不匹配自然被剔除。
      */
     private fun learnedPeers(iface: String): List<Pair<String, String>> =
-        Regex("""^(\d+\.\d+\.\d+\.\d+)\s+dev\s+\S+\s+lladdr\s+([0-9a-fA-F:]{17})""", RegexOption.MULTILINE)
+        Regex(
+            """^(\d+\.\d+\.\d+\.\d+)\s+(?:dev\s+\S+\s+)?lladdr\s+([0-9a-fA-F:]{17})""",
+            RegexOption.MULTILINE,
+        )
             .findAll(sh("ip neigh show dev $iface"))
             .map { it.groupValues[1] to it.groupValues[2].lowercase() }
             .distinctBy { it.second }

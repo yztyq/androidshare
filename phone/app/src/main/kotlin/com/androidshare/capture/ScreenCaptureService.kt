@@ -47,6 +47,9 @@ import com.androidshare.transport.CshrLink
 class ScreenCaptureService : Service() {
 
     private var link: CshrLink? = null
+
+    /** 本条连接是否已经向 [AppState] 记过一笔引用，保证加减成对。 */
+    @Volatile private var refHeld = false
     private var encoder: ScreenEncoder? = null
     private var telephony: PhoneTelephony? = null
     private var netTunnel: NetTunnel? = null
@@ -198,7 +201,12 @@ class ScreenCaptureService : Service() {
     private val linkListener = object : CshrLink.Listener {
         override fun onConnected() {
             Log.i(TAG, "链路已连上，发 VIDEO_CONFIG 并要一帧 IDR")
-            AppState.connected = true
+            // 引用计数 +1，且保证一条连接只加一次：投屏和通信共享是两条独立链路，
+            // 谁断开只减自己那份，否则一条断了两端界面就一起变未连接。
+            if (!refHeld) {
+                refHeld = true
+                AppState.attachLink()
+            }
             sendConfig()
             encoder?.requestKeyFrame()
         }
@@ -210,7 +218,10 @@ class ScreenCaptureService : Service() {
 
         override fun onDisconnected(reason: String) {
             Log.w(TAG, "链路断开：$reason（采集继续，帧先丢）")
-            AppState.connected = false
+            if (refHeld) {
+                refHeld = false
+                AppState.detachLink()
+            }
         }
 
         override fun onFrame(frame: CshrFrame.Frame) {

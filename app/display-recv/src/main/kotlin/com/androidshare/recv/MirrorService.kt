@@ -693,8 +693,10 @@ class MirrorService : Service() {
                     Log.i(TAG, "VIDEO_CONFIG ${cfg.width}x${cfg.height} @${cfg.fps}fps")
                     main.post {
                         // 只建过通道、没摆窗口的（点的是「建立连接」而不是「投屏」），
-                        // 现在手机真开始推流了，把窗口补出来。
-                        if (uiWanted) showUi()
+                        // 现在手机真开始推流了，把窗口补出来。判据是"还没摆过窗"，
+                        // 不能看 uiWanted——那个只决定服务刚起来时摆不摆，点「建立连接」
+                        // 时它是 false，照它判就永远不会弹窗（之前手机点投屏平板没反应就是这个）。
+                        if (view == null) showUi()
                         view?.config = cfg
                         fitToAspect()
                         // 有配置就说明手机开始推流了，撤掉等待层

@@ -79,8 +79,35 @@ object AppState {
     @Volatile var netDownBytes = 0L
     @Volatile var netUpBytes = 0L
 
+    /**
+     * 当前活着的链路条数。
+     *
+     * 手机侧同一时刻可能有两条：通信共享走 [com.androidshare.home.LinkService]，
+     * 投屏走 [com.androidshare.capture.ScreenCaptureService]。它们是各自独立连上
+     * 平板、各自断开的，所以 [connected] 不能由某一条自己说了算——通道那条断了
+     * 而投屏还在时，界面必须继续显示"已连接"，否则会出现"手机显示未连接、平板显示
+     * 已连接"那种两端打架的状态。
+     */
+    private val linkRefs = java.util.concurrent.atomic.AtomicInteger(0)
+
+    /** 一条链路建好（认证通过）：计数 +1，有任意一条在线就算已连接。 */
+    fun attachLink() {
+        linkRefs.incrementAndGet()
+        connected = true
+    }
+
+    /** 一条链路断开：计数 -1，只有一条都不剩才算整条通道断了。 */
+    fun detachLink() {
+        val n = linkRefs.decrementAndGet()
+        if (n <= 0) {
+            linkRefs.set(0)
+            connected = false
+        }
+    }
+
     /** 链路断开时清掉连接相关部分；最近一次的短信/通话文本刻意保留，免得界面突然变空。 */
     fun clearLink() {
+        linkRefs.set(0)
         connected = false
         peerName = ""
         peerCaps = 0

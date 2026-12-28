@@ -38,6 +38,9 @@ class LinkService : Service() {
     /** 当前链路的目标地址，用来忽略"地址没变"的重连广播。 */
     private var currentHost: String = ""
 
+    /** 这条链路是否已经向 [AppState] 记过一笔引用，保证加减成对。 */
+    @Volatile private var refHeld = false
+
     /** 等对端地址的后台线程（热点刚起、ARP 还没学到时用）。 */
     private var waitThread: Thread? = null
 
@@ -117,6 +120,10 @@ class LinkService : Service() {
                 val h = AppState.peerIp.ifBlank { s.host }.ifBlank { discoverPeerIp() }
                 if (h.isNotBlank()) {
                     Log.i(TAG, "等到对端地址 → $h，开始连接")
+                    // 自己发现的地址也回写：投屏卡片、采集服务都从这两处取地址，
+                    // 只在链路服务内部知道的话，界面那边还是"不知道对端在哪"。
+                    AppState.peerIp = h
+                    s.host = h
                     startLink(h, port)
                     return@Thread
                 }
@@ -163,7 +170,13 @@ class LinkService : Service() {
         ""
     }
 
-    private fun startLink(host: String, port: Int) {        currentHost = host
+    private fun startLink(host: String, port: Int) {
+        currentHost = host
+        // 所有走到这里的路径（手点、等 ARP 等到、心跳自愈、对端请求重连）都算"地址已确定"，
+        // 统一在这里落一份：投屏卡片和采集服务只从 AppState / settings 取地址，
+        // 链路段自己知道是不够的——否则会出现"通道明明是通的，点投屏却说等对端"。
+        AppState.peerIp = host
+        AppSettings(this).host = host
         link = CshrLink(
             host = host,
             port = port,
@@ -215,13 +228,22 @@ class LinkService : Service() {
          */
         override fun onAuthenticated() {
             Log.i(TAG, "会话认证通过，通道可用")
-            AppState.connected = true
+            // 用引用计数而不是直接置真：投屏那条链路也在写 connected，
+            // 这里置真、那边断开置假的话，两条一起跑时界面会来回跳。
+            if (!refHeld) {
+                refHeld = true
+                AppState.attachLink()
+            }
             updateNotification("通道已就绪 · 通话 / 短信 / 网络共享可用")
         }
 
         override fun onDisconnected(reason: String) {
             Log.w(TAG, "链路断开：$reason")
-            AppState.connected = false
+            // 同上：只减自己这一份引用，投屏那条还活着时 connected 保持为真
+            if (refHeld) {
+                refHeld = false
+                AppState.detachLink()
+            }
             updateNotification("链路断开：$reason")
             // 自己恢复：热点抖动、对端重启都会走到这里。用户没喊停就收掉旧链路、
             // 回到"等地址"状态自己重连，免得界面一直停在未连接等人来点。
