@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+
+    <!-- 虚拟按键：暗底上的浅色胶囊，按下有反馈 -->
+    <style name="KeyCap">
+        <item name="android:layout_width">96dp</item>
+        <item name="android:layout_height">44dp</item>
+        <item name="android:layout_marginStart">10dp</item>
+        <item name="android:layout_marginEnd">10dp</item>
+        <item name="android:gravity">center</item>
+        <item name="android:textSize">14sp</item>
+        <item name="android:textColor">#E6E8EB</item>
+        <item name="android:background">@drawable/bg_keycap</item>
+        <item name="android:clickable">true</item>
+        <item name="android:focusable">true</item>
+    </style>
+
+</resources>

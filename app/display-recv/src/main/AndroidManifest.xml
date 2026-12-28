@@ -5,20 +5,33 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
 
-    <!-- 全屏投屏视图，入口从 app/home 的「投屏」卡片进 -->
+    <!-- 投屏窗口是悬浮窗：盖在平板上层，平板还能照常操作别的应用 -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+
     <application>
         <!--
-            launchMode=singleTask：主界面「投屏」卡重复点会再发一次 Intent，
-            standard 会叠一个新实例、两个实例抢同一个端口 ——
-            第二个必然 bind 失败 EADDRINUSE，而旧实例还占着它。
-            单实例之后重复点只是 onNewIntent，端口只 bind 一次。
+            投屏窗口的服务：链路 + 悬浮窗 + 解码都在这里，Activity 只是入口。
+            进程活着窗口就在，切到别的应用也不会掉。
         -->
+        <service
+            android:name=".MirrorService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="display_mirror_overlay" />
+        </service>
+
+        <!-- 兼容入口：旧版本从这里进投屏，现在只负责把服务拉起来然后自己退掉 -->
         <activity
             android:name=".ReceiverActivity"
             android:configChanges="orientation|screenSize|keyboardHidden|screenLayout"
             android:exported="false"
             android:launchMode="singleTask"
-            android:screenOrientation="landscape" />
+            android:screenOrientation="landscape"
+            android:theme="@android:style/Theme.NoDisplay" />
     </application>
 
 </manifest>

@@ -51,6 +51,16 @@
             </intent-filter>
         </activity>
 
+        <!-- 通信共享 / 网络共享出口：只连链路，不采集屏幕（不需要投屏授权） -->
+        <service
+            android:name=".home.LinkService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="commshare_link" />
+        </service>
+
         <!-- 网络共享（当前主线）：手机侧开软 AP 并挂 MAC 白名单 -->
         <service
             android:name=".home.net.SoftApHostService"

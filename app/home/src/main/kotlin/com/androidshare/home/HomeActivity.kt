@@ -34,6 +34,7 @@ import com.androidshare.pair.PairAgent
 import com.androidshare.pair.PairChannel
 import com.androidshare.pair.PairCrypto
 import com.androidshare.pair.PairStore
+import com.androidshare.recv.MirrorService
 import com.androidshare.recv.ReceiverActivity
 import com.androidshare.share.AppState
 import com.androidshare.transport.CshrFrame
@@ -138,10 +139,14 @@ class HomeActivity : Activity() {
         findViewById<View>(R.id.card_cast).setOnClickListener { onCastClick() }
         findViewById<View>(R.id.card_net).setOnClickListener { onNetClick() }
         findViewById<View>(R.id.card_call).setOnClickListener {
-            if (AppState.callText.isNotEmpty()) toast(AppState.callText) else toast("暂无通话")
+            ensureChannel {
+                if (AppState.callText.isNotEmpty()) toast(AppState.callText) else toast("通道已就绪，平板可直接拨号")
+            }
         }
         findViewById<View>(R.id.card_sms).setOnClickListener {
-            if (AppState.smsText.isNotEmpty()) toast(AppState.smsText) else toast("暂无短信")
+            ensureChannel {
+                if (AppState.smsText.isNotEmpty()) toast(AppState.smsText) else toast("通道已就绪，短信会同步到平板")
+            }
         }
 
         ui.post(tick)
@@ -183,6 +188,17 @@ class HomeActivity : Activity() {
 
     private fun refresh() {
         val on = AppState.connected
+
+        // 点了投屏但对端地址还没学到（首次配对后热点刚起）：地址一出来就自己开始，
+        // 不再让用户"等一会儿再点一次"——那看起来就像点了没反应。
+        if (pendingCast && settings.isSender && !AppState.casting) {
+            val h = settings.host.ifBlank { AppState.peerIp }
+            if (h.isNotBlank()) {
+                pendingCast = false
+                settings.host = h
+                requestCapture()
+            }
+        }
 
         subTitle.text = when {
             on && AppState.peerName.isNotBlank() -> "通信共享 · 已连接${AppState.peerName}"
@@ -284,6 +300,86 @@ class HomeActivity : Activity() {
         sub.setTextColor(getColor(if (on) R.color.accent else R.color.text_sub))
     }
 
+    // ------------------------------------------------------------ 通道（配对之后才开）
+
+    /**
+     * 没配对就不给开通道。
+     *
+     * 这不是为了多一次点击：链路靠配对密钥认证，没这份密钥就只能退回到热点口令派生值，
+     * 那等于谁抄了口令都能连上来。所以按钮先拦住，并顺手把配对入口递出去。
+     */
+    private fun requirePaired(): Boolean {
+        if (pairStore.isPaired) return true
+        AlertDialog.Builder(this)
+            .setTitle("先配对")
+            .setMessage(
+                "通道只在配对之后建立。\n\n" +
+                    "A 端点右上「开启广播」，B 端点「配对扫描」→ 选中对方 → 两端显示同一个配对码，" +
+                    "被请求方点确认即完成配对。",
+            )
+            .setPositiveButton("开启广播") { _, _ -> onBeaconClick() }
+            .setNegativeButton("关闭", null)
+            .show()
+        return false
+    }
+
+    /**
+     * 建通道：一条通道 = 网段可达 + 一条 CSHR 连接，通话 / 短信 / 网络共享 / 投屏都跑在同一份上。
+     *
+     * 手机侧（有 SIM 的那台）：开软 AP 当网关 → 从 ARP 拿到对方地址 → 主动连过去；
+     * 平板侧：接入那个热点 → 起来监听等手机连进来。
+     * 两边都不再需要手填 IP，地址要么来自 ARP，要么由对端主动连过来。
+     */
+    private fun ensureChannel(then: (() -> Unit)? = null) {
+        if (!requirePaired()) return
+
+        // 记下这份愿望：对端晚接入时由 SoftApHostService 自动补连
+        settings.wantChannel = true
+
+        if (settings.isSender) {
+            if (!AppState.netSharing) {
+                startForegroundService(Intent(this, SoftApHostService::class.java))
+                AppState.netSharing = true
+                toast("正在建通道：开热点 → 等对端接入")
+            }
+            connectWhenPeerArrives(then)
+        } else {
+            if (!AppState.netSharing) {
+                startForegroundService(Intent(this, SoftApClient::class.java))
+                AppState.netSharing = true
+            }
+            // 平板侧要有个监听端：ReceiverActivity 就是那个 CshrServer
+            if (!AppState.receiving) startReceiver()
+            toast(if (AppState.connected) "通道已就绪" else "正在接入热点，等待手机连入")
+            then?.invoke()
+        }
+    }
+
+    /**
+     * 手机侧：等 ARP 里出现对端再连。
+     *
+     * 连得太早一定失败——热点刚起来时对方还没拿到 IP。这里轮询 [AppState.peerIp]，
+     * 由 SoftApHostService 每轮看护时从 `ip neigh` 刷新，最多等 [PEER_WAIT_SEC] 秒。
+     */
+    private fun connectWhenPeerArrives(then: (() -> Unit)? = null, waited: Int = 0) {
+        val ip = AppState.peerIp
+        if (ip.isNotEmpty()) {
+            startForegroundService(LinkService.startIntent(this, ip, settings.port))
+            // 旧的手填路径也跟着补上，投屏卡片还在用它
+            settings.host = ip
+            Log.i(TAG, "通道已建立 → $ip:${settings.port}")
+            toast("通道已建立 → $ip")
+            if (then != null) ui.postDelayed(then, 800)
+            return
+        }
+        if (waited >= PEER_WAIT_SEC) {
+            // 不算失败：愿望已经记在设置里，对端一接进热点就会自动连上
+            toast("热点已就绪，等对端接入后会自动连上")
+            return
+        }
+        ui.postDelayed({ connectWhenPeerArrives(then, waited + 1) }, 1000)
+    }
+
     // ------------------------------------------------------------ 投屏卡片
 
     private fun onCastClick() {
@@ -293,15 +389,41 @@ class HomeActivity : Activity() {
             toast("已停止发送")
             return
         }
-        if (settings.isSender) requestCapture() else startReceiver()
+        if (!requirePaired()) return
+        // 出画面的方向固定是 手机 → 平板，与谁点这张卡片无关。
+        if (settings.isSender) {
+            // 热点必须同时起来，否则平板无处可连；采集自带重连，平板后接入也能自己连上
+            if (!AppState.netSharing) {
+                startForegroundService(Intent(this, SoftApHostService::class.java))
+                AppState.netSharing = true
+            }
+            settings.wantChannel = true
+            val host = settings.host.ifBlank { AppState.peerIp }
+            if (host.isBlank()) {
+                // 第一次用、还没有对方地址：先把 ARP 等出来，地址一学到就由 refresh() 自动接上
+                pendingCast = true
+                toast("热点正在开启，对端接入后自动开始投屏")
+                ensureChannel()
+                return
+            }
+            settings.host = host
+            requestCapture()
+        } else {
+            startReceiver()
+        }
     }
 
     private fun requestCapture() {
-        if (settings.host.isBlank()) {
-            toast("先在设置里填对方的 IP")
-            showSettings()
+        // 地址不再靠手抄：配对之后由 ARP / 对端接入自动填进 settings.host，
+        // 万一还没有就先建通道，连上后再点一次投屏即可。
+        val host = settings.host.ifBlank { AppState.peerIp }
+        if (host.isBlank()) {
+            pendingCast = true
+            toast("热点正在开启，对端接入后自动开始投屏")
+            ensureChannel()
             return
         }
+        settings.host = host
         // 通信共享的权限先要一遍，被拒也照样能投屏，只是对应功能降级
         if (!permsGranted()) {
             if (!permAsked) {
@@ -360,6 +482,9 @@ class HomeActivity : Activity() {
         val intent = ScreenCaptureService.startIntent(
             this, resultCode, data, settings.host, settings.port,
         )
+        // 投屏和通信共享跑的是同一套协议、同一个端口：只连不采的链路先让位，
+        // 否则平板侧 CshrServer 上会挂两条连接，帧和 RIL 请求分到哪条说不清。
+        startService(LinkService.stopIntent(this))
         startService(intent)
         AppState.casting = true
         toast("开始投屏到 ${settings.host}:${settings.port}")
@@ -367,10 +492,14 @@ class HomeActivity : Activity() {
     }
 
     private fun startReceiver() {
-        startActivity(
-            Intent(this, ReceiverActivity::class.java)
-                .putExtra(ReceiverActivity.EXTRA_PORT, settings.port),
-        )
+        // 接收端也得先把网段接上：没有这条通路，手机那边连不进来。
+        // 放在这里而不是只在 ensureChannel 里，是因为投屏卡片直接就能走到这一步。
+        if (!settings.isSender && !AppState.netSharing) {
+            startForegroundService(Intent(this, SoftApClient::class.java))
+            AppState.netSharing = true
+        }
+        // 画面是悬浮小窗，平板本身继续可用：不再跳一个占满屏幕的页面
+        startForegroundService(MirrorService.startIntent(this, settings.port))
         AppState.receiving = true
     }
 
@@ -386,17 +515,17 @@ class HomeActivity : Activity() {
             stopService(Intent(this, SoftApClient::class.java))
             stopService(Intent(this, P2pHostService::class.java))
             stopService(Intent(this, P2pClient::class.java))
+            // 通道也跟着收：没有网段就没有可用链路，留着只会一直重连
+            startService(LinkService.stopIntent(this))
+            settings.wantChannel = false
             AppState.netSharing = false
             toast("网络共享已关闭")
             return
         }
-        // 软 AP 本身就是系统级能力，不依赖 CSHR 链路
-        val sender = AppSettings(this).isSender
-        val svc = if (sender) SoftApHostService::class.java else SoftApClient::class.java
-        startForegroundService(Intent(this, svc))
-        AppState.netSharing = true
-        toast(if (sender) "热点已开启（本机当网关）" else "正在接入手机热点")
-        Log.i(TAG, "起网络共享服务：${svc.simpleName}")
+        // 网络共享就是"软 AP + 系统 NAT"这一层，它本来就属于通道本身，
+        // 所以和通话 / 短信走同一个入口，只是额外把隧道那一侧也带起来。
+        ensureChannel { toast("网络共享已开启") }
+        Log.i(TAG, "网络共享：走通道入口，角色=${if (settings.isSender) "网关" else "客户端"}")
     }
 
     /** 旧路线保留：VpnService 隧道，暂时不再从这里启动。 */
@@ -757,6 +886,10 @@ class HomeActivity : Activity() {
         }
         return PairAgent(pairStore).also {
             it.deviceName = DeviceInfo.model(this)
+            // 这三项随 HELLO 一起过去，对端首页右列就能显示，不用配完再单独问一遍
+            it.deviceVersion = DeviceInfo.version()
+            it.devicePlatform = DeviceInfo.platform()
+            it.deviceKernel = DeviceInfo.kernel()
             pairAgent = it
         }
     }
@@ -819,6 +952,9 @@ class HomeActivity : Activity() {
         /** 扫太久用户会以为卡住；6 秒够走到隔壁房间。 */
         private const val SCAN_MS = 6000L
 
+        /** 手机侧等对端接进热点、ARP 里出现地址的上限。 */
+        private const val PEER_WAIT_SEC = 25
+
         private val BT_PERMS = arrayOf(
             android.Manifest.permission.BLUETOOTH_SCAN,
             android.Manifest.permission.BLUETOOTH_CONNECT,
@@ -830,5 +966,8 @@ class HomeActivity : Activity() {
 
         /** 权限只问一次，跨 Activity 重建保留。 */
         private var permAsked = false
+
+        /** 点了投屏但还在等对端地址：学到地址后由 refresh() 自动续上。 */
+        private var pendingCast = false
     }
 }

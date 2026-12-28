@@ -1,6 +1,7 @@
 package com.androidshare.home
 
 import android.content.Context
+import android.content.pm.PackageManager
 
 /**
  * 主界面的设置项：本机扮演什么角色、对方地址、端口。
@@ -9,6 +10,9 @@ import android.content.Context
  * 而且没有多进程写入的并发问题。
  */
 class AppSettings(ctx: Context) {
+
+    /** 判角色要用它（telephony 特性只能在 Context 上查），存一份应用级引用，不持有 Activity。 */
+    private val ctx: Context = ctx.applicationContext
 
     private val sp = ctx.getSharedPreferences("androidshare", Context.MODE_PRIVATE)
 
@@ -43,7 +47,26 @@ class AppSettings(ctx: Context) {
         get() = sp.getString(KEY_AP_PWD, DEFAULT_AP_PASSPHRASE) ?: DEFAULT_AP_PASSPHRASE
         set(v) = sp.edit().putString(KEY_AP_PWD, v.trim()).apply()
 
-    val isSender: Boolean get() = role == ROLE_SEND
+    /**
+     * 谁当"手机端"（出 SIM、当网关、采集屏幕）：能读 SIM 的那台。
+     *
+     * 不按谁点了卡片、也不按设置里手选的 role —— 共享方向固定是**手机 → 平板**，
+     * 平板点通话共享，仍然是手机把能力借出来。所以只看 android.hardware.telephony：
+     * 实测平板 TB375FC 只有 telephony.ims、没有 telephony，红魔则是一整套。
+     */
+    val isSender: Boolean
+        get() = ctx.packageManager.hasSystemFeature(PackageManager.FEATURE_TELEPHONY)
+
+    /**
+     * 用户是否想要一条通道（点了通话 / 短信 / 网络 / 投屏任一卡片）。
+     *
+     * 为什么要记到设置里：手机侧点卡片时对方往往还没接进热点，ARP 里没有地址，
+     * 连接只能等。这个愿望存在这里，[com.androidshare.home.net.SoftApHostService]
+     * 每轮看护看到"想连 + 有地址"就自动把链路拉起来，人不用回来再点一次。
+     */
+    var wantChannel: Boolean
+        get() = sp.getBoolean(KEY_WANT_CHANNEL, false)
+        set(v) = sp.edit().putBoolean(KEY_WANT_CHANNEL, v).apply()
 
     companion object {
         const val ROLE_SEND = "send"
@@ -63,5 +86,6 @@ class AppSettings(ctx: Context) {
         private const val KEY_PORT = "port"
         private const val KEY_CLIENT_MAC = "clientMac"
         private const val KEY_AP_PWD = "apPassphrase"
+        private const val KEY_WANT_CHANNEL = "wantChannel"
     }
 }

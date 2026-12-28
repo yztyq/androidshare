@@ -70,6 +70,26 @@ object Pairing {
     }
 
     /**
+     * 配对之后软 AP 的口令，由配对密钥派生。
+     *
+     * 为什么需要它：通道是"配对完成才开"，而热点口令原本是两端各存一份的设置项，
+     * 只要有一边改过（哪怕只是测试时改错一个字），平板就永远连不上热点，
+     * 表现出来的却是"点了卡片没反应"。同一份 pairKey 派生出同一个口令，
+     * 配对成功即同步，人不用记也不用填。
+     *
+     * 输出是 32 个可打印 ASCII 字符（WPA2 允许 8–63），十六进制所以没有转义问题。
+     */
+    fun apPassphrase(key: ByteArray): String {
+        val d = java.security.MessageDigest.getInstance("SHA-256").apply {
+            update(key)
+            update("androidshare/softap/v1".toByteArray())
+        }.digest()
+        val sb = StringBuilder("AS")
+        for (i in 0 until 15) sb.append("%02x".format(d[i]))
+        return sb.toString()
+    }
+
+    /**
      * 预热。
      *
      * 手机侧是在 onStartCommand 的主线程上构造 [com.androidshare.transport.CshrLink]

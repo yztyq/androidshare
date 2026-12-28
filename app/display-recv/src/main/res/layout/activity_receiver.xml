@@ -1,24 +1,61 @@
 <?xml version="1.0" encoding="utf-8"?>
-<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="#000000">
-
-    <FrameLayout
-        android:id="@+id/root"
-        android:layout_width="match_parent"
-        android:layout_height="match_parent" />
+    android:background="#0D0E10"
+    android:orientation="vertical">
 
     <TextView
         android:id="@+id/status"
-        android:layout_width="wrap_content"
+        android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_gravity="top|start"
-        android:layout_margin="12dp"
-        android:background="#99000000"
-        android:padding="8dp"
+        android:paddingStart="16dp"
+        android:paddingTop="10dp"
+        android:paddingEnd="16dp"
+        android:paddingBottom="10dp"
         android:text="启动中…"
-        android:textColor="#FFFFFF"
+        android:textColor="#9AA0A6"
         android:textSize="12sp" />
 
-</FrameLayout>
+    <!-- 手机屏的窗口：尺寸由代码按手机画面比例算出来，不铺满 -->
+    <FrameLayout
+        android:id="@+id/root"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1">
+
+        <FrameLayout
+            android:id="@+id/phone_frame"
+            android:layout_width="360dp"
+            android:layout_height="640dp"
+            android:layout_gravity="center"
+            android:background="@drawable/bg_phone_frame"
+            android:padding="6dp" />
+    </FrameLayout>
+
+    <!-- 虚拟按键：平板摸不到手机的实体键，这三个是最小集合 -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center"
+        android:orientation="horizontal"
+        android:paddingTop="6dp"
+        android:paddingBottom="14dp">
+
+        <TextView
+            android:id="@+id/key_back"
+            style="@style/KeyCap"
+            android:text="返回" />
+
+        <TextView
+            android:id="@+id/key_home"
+            style="@style/KeyCap"
+            android:text="主页" />
+
+        <TextView
+            android:id="@+id/key_task"
+            style="@style/KeyCap"
+            android:text="任务" />
+    </LinearLayout>
+
+</LinearLayout>

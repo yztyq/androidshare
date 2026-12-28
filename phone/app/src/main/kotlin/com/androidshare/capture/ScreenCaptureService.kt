@@ -54,6 +54,9 @@ class ScreenCaptureService : Service() {
     private var virtualDisplay: VirtualDisplay? = null
     private var cfg: VideoConfig? = null
 
+    /** 平板窗口里的触摸/按键往这台手机的屏幕上落。 */
+    private var inject: InputInject? = null
+
     private val main = Handler(Looper.getMainLooper())
 
     override fun onCreate() {
@@ -114,7 +117,11 @@ class ScreenCaptureService : Service() {
         val (w, h, dpi) = screenSize()
         val config = VideoDecoder.suggestedConfig(w, h)
         cfg = config
-        Log.i(TAG, "屏幕 ${w}x$h @${dpi}dpi → 采集 ${config.width}x${config.height} @${config.fps}fps ${config.bitrate / 1000}kbps")
+        // 注入必须按**真实屏幕**像素换算：screenSize() 给的是缩到长边 1920 的采集尺寸，
+        // 拿它乘归一化值，点哪都只落到屏幕上四分之三的位置（点首页卡片会偏到别处）。
+        val (realW, realH) = realScreenSize()
+        inject = InputInject(realW, realH)
+        Log.i(TAG, "屏幕 ${realW}x$realH @${dpi}dpi → 采集 ${config.width}x${config.height} @${config.fps}fps ${config.bitrate / 1000}kbps")
 
         // 1. 链路先起，连接是异步的，别等
         link = CshrLink(
@@ -218,7 +225,11 @@ class ScreenCaptureService : Service() {
                     Log.i(TAG, "对端请求 IDR，requestSeq=$reqSeq")
                     encoder?.requestKeyFrame()
                 }
-                CshrFrame.INPUT -> Log.d(TAG, "收到输入回流 ${frame.payload.size} 字节")
+                CshrFrame.INPUT -> {
+                    val inj = inject
+                    if (inj == null) Log.w(TAG, "收到输入回流但注入器未就绪")
+                    else inj.onInput(frame.payload)
+                }
                 CshrFrame.RIL_REQ -> {
                     val t = telephony
                     if (t == null) Log.w(TAG, "收到 RIL 请求但通信共享未启动")
@@ -254,6 +265,8 @@ class ScreenCaptureService : Service() {
         netTunnel?.shutdown()
         netTunnel = null
 
+        inject = null
+
         virtualDisplay?.release()
         virtualDisplay = null
 
@@ -274,6 +287,25 @@ class ScreenCaptureService : Service() {
     // ------------------------------------------------------------ 屏幕尺寸
 
     /** 长边压到 1920 以内，宽高取偶数（编码器要求）。 */
+    /**
+     * 真实屏幕像素（不缩）。
+     *
+     * 和 [screenSize] 分开是因为两者用途不同：编码要缩到长边 1920 省带宽，
+     * 注入必须用原屏像素，否则归一化坐标换出来的点会落在屏幕四分之三以内。
+     */
+    private fun realScreenSize(): Pair<Int, Int> {
+        val wm = getSystemService(WindowManager::class.java)
+        return if (Build.VERSION.SDK_INT >= 30) {
+            val b = wm.currentWindowMetrics.bounds
+            b.width() to b.height()
+        } else {
+            val m = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            wm.defaultDisplay.getRealMetrics(m)
+            m.widthPixels to m.heightPixels
+        }
+    }
+
     private fun screenSize(): Triple<Int, Int, Int> {
         val wm = getSystemService(WindowManager::class.java)
         val (pw, ph, dpi) = if (Build.VERSION.SDK_INT >= 30) {

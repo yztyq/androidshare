@@ -23,6 +23,14 @@ object AppState {
     /** 对端声明的能力位，用来判断四宫格里哪几个该亮。 */
     @Volatile var peerCaps = 0
 
+    /**
+     * 对端在本次通道网段上的地址。
+     *
+     * 手机当网关时它由软 AP 的 ARP 表得出（对方连上热点就有）；
+     * 配过对就不该再让人手抄 IP。
+     */
+    @Volatile var peerIp = ""
+
     /** 本机是否正在采集发送。 */
     @Volatile var casting = false
 

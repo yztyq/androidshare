@@ -8,7 +8,9 @@ import android.content.Intent
 import android.os.IBinder
 import android.util.Log
 import com.androidshare.home.AppSettings
+import com.androidshare.home.LinkService
 import com.androidshare.net.sleepQuietly
+import com.androidshare.share.AppState
 import java.io.BufferedReader
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -66,9 +68,34 @@ class SoftApHostService : Service() {
         val upstream = upstreamIface() ?: return false
         applyNat(iface, upstream)
         applyWhitelist(iface, s.clientMac)
+
+        // 对端地址不让人手抄：连上热点的客户端本来就写在 ARP 表里，
+        // 这里把它交出去，上层点「通话/短信/网络」时直接用它建链路。
+        val peers = learnedPeers(iface)
         val apIp = firstIpv4(iface) ?: "?"
+        val picked = peers.firstOrNull()
+        if (picked != null) {
+            if (AppState.peerIp != picked.first) {
+                Log.i(TAG, "对端地址 → ${picked.first}（${picked.second}）")
+                // 已经连着旧地址的链路换到新地址重连
+                LinkService.reconnect(this, picked.first, s.port)
+            }
+            AppState.peerIp = picked.first
+
+            // 用户点过卡片就一直算"想连"：对端晚一点接进来也照样能自动连上，
+            // 不用人回到首页再点一次。LinkService 自己会忽略重复启动。
+            if (s.wantChannel && !AppState.connected) {
+                runCatching {
+                    startForegroundService(LinkService.startIntent(this, picked.first, s.port))
+                }.onFailure { Log.w(TAG, "起链路服务失败：${it.message}") }
+            }
+        } else if (AppState.peerIp.isNotEmpty()) {
+            // ARP 条目过期（对方掉线）：保留旧值不主动清，避免抖动时链路来回重连
+            Log.i(TAG, "ARP 表暂无客户端，沿用上次地址 ${AppState.peerIp}")
+        }
+
         val who = appliedMac.ifEmpty { "等待客户端接入" }
-        Log.i(TAG, "热点就绪 iface=$iface ip=$apIp 上游=$upstream 白名单=$who")
+        Log.i(TAG, "热点就绪 iface=$iface ip=$apIp 上游=$upstream 白名单=$who 对端=${AppState.peerIp.ifEmpty { "?" }}")
         notify("热点已开 · $apIp · $who")
         return true
     }
@@ -177,6 +204,19 @@ class SoftApHostService : Service() {
             .findAll(sh("ip neigh show dev $iface"))
             .map { it.groupValues[1].lowercase() }
             .distinct()
+            .toList()
+
+    /**
+     * ARP 表里客户端的 (IP, MAC)。
+     *
+     * `ip neigh show` 一行长这样：`172.16.242.159 dev wlan2 lladdr 2a:fb:... REACHABLE`，
+     * 失败态（FAILED/INCOMPLETE）的行没有 lladdr，正则不匹配自然被剔除。
+     */
+    private fun learnedPeers(iface: String): List<Pair<String, String>> =
+        Regex("""^(\d+\.\d+\.\d+\.\d+)\s+dev\s+\S+\s+lladdr\s+([0-9a-fA-F:]{17})""", RegexOption.MULTILINE)
+            .findAll(sh("ip neigh show dev $iface"))
+            .map { it.groupValues[1] to it.groupValues[2].lowercase() }
+            .distinctBy { it.second }
             .toList()
 
     private fun whitelistPresent(iface: String): Boolean {

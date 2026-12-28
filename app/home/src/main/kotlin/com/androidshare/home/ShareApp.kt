@@ -20,11 +20,21 @@ class ShareApp : Application() {
     override fun onCreate() {
         super.onCreate()
 
+        val settings = AppSettings(this)
+        val pairKey = PairStore(this).pairKey()
+
+        // 配对过：热点口令跟着配对密钥走，两端算出来是同一串，
+        // 于是"配对完成 → 点卡片就能开通道"，不用再有人去同步口令。
+        if (pairKey != null) {
+            val pwd = Pairing.apPassphrase(pairKey)
+            if (settings.apPassphrase != pwd) settings.apPassphrase = pwd
+        }
+
         // 口令跟随设置；空值由 Pairing.use 自己回落到默认
-        Pairing.use(AppSettings(this).apPassphrase)
+        Pairing.use(settings.apPassphrase)
 
         // 配对过就用配对密钥，没配对才走口令派生。
         // 这一步必须在这里：服务/接收端被系统直接拉起时也要拿到同一份密钥。
-        Pairing.usePairKey(PairStore(this).pairKey())
+        Pairing.usePairKey(pairKey)
     }
 }
