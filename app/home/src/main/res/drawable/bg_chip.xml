@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 小节标题右侧的胶囊按钮：浅蓝底 + 蓝色文字，和四个功能卡的图标底色同一套 -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="@color/tile" />
+    <corners android:radius="999dp" />
+</shape>

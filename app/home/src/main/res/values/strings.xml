@@ -5,10 +5,20 @@
     <string name="section_device">设备信息</string>
     <string name="section_feature">共享功能</string>
 
+    <string name="pair_action">配对</string>
+    <string name="pair_action_paired">已配对</string>
+    <string name="pair_scan">配对扫描</string>
+    <string name="pair_scanning">正在扫描…</string>
+    <string name="beacon_on">开启广播</string>
+    <string name="beacon_off">关闭广播</string>
+    <string name="beacon_waiting">广播中，等待被扫描</string>
+
     <string name="label_device">当前设备</string>
+    <string name="label_peer">配对设备</string>
     <string name="label_version">系统版本</string>
     <string name="label_platform">平台</string>
     <string name="label_kernel">内核版本</string>
+    <string name="peer_none">未配对</string>
 
     <string name="feat_net">网络共享</string>
     <string name="feat_call">通话共享</string>

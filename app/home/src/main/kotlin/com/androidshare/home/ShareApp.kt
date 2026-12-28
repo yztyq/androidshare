@@ -2,6 +2,7 @@ package com.androidshare.home
 
 import android.app.Application
 import com.androidshare.auth.Pairing
+import com.androidshare.pair.PairStore
 
 /**
  * 进程入口：把设置里的热点口令灌进 [Pairing]。
@@ -18,7 +19,12 @@ class ShareApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+
         // 口令跟随设置；空值由 Pairing.use 自己回落到默认
         Pairing.use(AppSettings(this).apPassphrase)
+
+        // 配对过就用配对密钥，没配对才走口令派生。
+        // 这一步必须在这里：服务/接收端被系统直接拉起时也要拿到同一份密钥。
+        Pairing.usePairKey(PairStore(this).pairKey())
     }
 }
