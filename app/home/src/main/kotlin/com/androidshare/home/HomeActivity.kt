@@ -18,6 +18,7 @@ import android.widget.RadioGroup
 import android.widget.TextView
 import android.widget.Toast
 import com.androidshare.R
+import com.androidshare.auth.Pairing
 import com.androidshare.capture.PhoneTelephony
 import com.androidshare.capture.ScreenCaptureService
 import com.androidshare.home.net.P2pClient
@@ -66,6 +67,9 @@ class HomeActivity : Activity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_home)
         settings = AppSettings(this)
+
+        // 会话认证的 PSK 是 PBKDF2 算出来的，别等点"投屏"才在主线程现算
+        Pairing.prewarm()
 
         subTitle = findViewById(R.id.tv_subtitle)
 

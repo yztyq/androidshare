@@ -25,4 +25,23 @@ object Pairing {
 
     fun psk(passphrase: String = DEFAULT_PASSPHRASE): ByteArray =
         cache.computeIfAbsent(passphrase) { Auth.derivePsk(it) }
+
+    /**
+     * 预热。
+     *
+     * 手机侧是在 onStartCommand 的主线程上构造 [com.androidshare.transport.CshrLink]
+     * 的，第一次点"投屏"会连带在主线程算一遍 PBKDF2，卡上一下。界面起来后先用
+     * 后台线程算好，真正连接时就是缓存命中。
+     *
+     * 预热失败不报错：真连接时会重算，错误在连接线程上暴露，比在这里吞掉更清楚。
+     */
+    fun prewarm(passphrase: String = DEFAULT_PASSPHRASE) {
+        if (cache.containsKey(passphrase)) return
+        Thread({
+            try {
+                psk(passphrase)
+            } catch (_: Throwable) {
+            }
+        }, "as-psk-prewarm").apply { isDaemon = true }.start()
+    }
 }
