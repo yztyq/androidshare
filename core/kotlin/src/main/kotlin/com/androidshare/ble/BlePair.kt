@@ -550,6 +550,36 @@ class BlePair(private val ctx: Context) {
         onOpen(link)
     }
 
+    /**
+     * 授权待命：起广播和 GATT server，等对端来问"可以连吗"。
+     *
+     * 与 [openHostChannel] 只差一处：这一条关闭时**不撤广播**。二次连接是反复发生的，
+     * 对端随时可能来问；撤了广播就得等下一次广告生效，中间那两秒对方会以为你没开蓝牙。
+     */
+    fun openConsentHost(onOpen: (BleLink) -> Unit, onFail: (String) -> Unit) {
+        if (!startBeacon()) {
+            onFail("蓝牙广播起不来")
+            return
+        }
+        val link = BleLink(
+            writer = { bytes -> notifyPeer(bytes) },
+            closer = { hostLink = null },
+        )
+        link.markOpen()
+        hostLink = link
+        onOpen(link)
+    }
+
+    /** 撤掉授权待命。要去做配对（独占 server/advertiser）之前先调这个。 */
+    fun stopConsentHost() {
+        val l = hostLink
+        hostLink = null
+        try {
+            l?.close()
+        } catch (_: Exception) {
+        }
+    }
+
     /** 把一段字节按 MTU 切片，逐片 notify 给对端，等上一片真发出去再发下一片。 */
     private fun notifyPeer(bytes: ByteArray) {
         val link = hostLink ?: return

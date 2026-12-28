@@ -2,18 +2,35 @@ package com.androidshare.pair
 
 import android.content.Context
 import android.util.Base64
+import org.json.JSONArray
+import org.json.JSONObject
 import java.util.UUID
 
 /**
  * 配对结果的本地存储。
  *
- * 一台设备只记**一对**：这是两台之间的点对点工具，不是多设备网络。
- * 再配对一次就覆盖上一对——解对比记错人更不容易出事。
+ * 保留**最近四台**配对过的设备：配对是蓝牙一次性的事，配好之后人只想在首页
+ * 直接点"建立连接"，不该每换一台就重配一遍。列表按"最近配对在前"排序，
+ * 第一台即当前活动设备——通道同一时刻只有一条，认证密钥、热点口令都取它的。
+ *
+ * 旧版本只存一对（键 `peerId`/`peerName`/`pairKey`…），首次读取时自动迁移成
+ * 列表里的一条，老用户升级后不会掉配对。
  *
  * 本机 id 是首次启动随机生成的 UUID，用来在 SAS 里区分两端，
  * 不取自序列号或 IMEI：那类标识不该进这一层，也不该出现在日志里。
  */
 class PairStore(context: Context) {
+
+    /** 一条配对记录。`pairKey` 是原始字节，落盘时才编码。 */
+    data class Device(
+        val peerId: String,
+        val peerName: String,
+        val peerVersion: String,
+        val peerPlatform: String,
+        val peerKernel: String,
+        val pairKey: ByteArray,
+        val pairedAt: Long,
+    )
 
     private val sp = context.applicationContext
         .getSharedPreferences(NAME, Context.MODE_PRIVATE)
@@ -28,30 +45,47 @@ class PairStore(context: Context) {
             return fresh
         }
 
-    val isPaired: Boolean get() = sp.contains(KEY_PAIR_KEY)
+    /** 是否至少配对过一台。 */
+    val isPaired: Boolean get() = devices().isNotEmpty()
 
-    /** 对端名字，配对时记下。未配对为空串。 */
-    val peerName: String get() = sp.getString(KEY_PEER_NAME, "") ?: ""
-
-    val peerId: String get() = sp.getString(KEY_PEER_ID, "") ?: ""
-
-    /** 对端设备画像，配对握手时由对方自报，桌面右列直接显示这三个值。 */
-    val peerVersion: String get() = sp.getString(KEY_PEER_VERSION, "—") ?: "—"
-    val peerPlatform: String get() = sp.getString(KEY_PEER_PLATFORM, "—") ?: "—"
-    val peerKernel: String get() = sp.getString(KEY_PEER_KERNEL, "—") ?: "—"
-
-    /** 配对密钥；未配对返回 null。 */
-    fun pairKey(): ByteArray? {
-        val s = sp.getString(KEY_PAIR_KEY, null) ?: return null
-        return try {
-            Base64.decode(s, Base64.NO_WRAP)
-        } catch (_: IllegalArgumentException) {
-            null
-        }
+    /** 当前活动设备（通道连的那台）；没配对返回 null。 */
+    fun active(): Device? {
+        val all = devices()
+        if (all.isEmpty()) return null
+        val id = sp.getString(KEY_ACTIVE_ID, "") ?: ""
+        return all.firstOrNull { it.peerId == id } ?: all.first()
     }
 
-    fun pairedAt(): Long = sp.getLong(KEY_PAIRED_AT, 0L)
+    /** 历史配对设备，最近配对在前，最多 [MAX_DEVICES] 台。 */
+    fun devices(): List<Device> {
+        val raw = sp.getString(KEY_DEVICES, null)
+        if (raw == null) {
+            val migrated = migrateLegacy()
+            if (migrated != null) return listOf(migrated)
+            return emptyList()
+        }
+        return runCatching { decode(raw) }.getOrElse { emptyList() }
+    }
 
+    /** 对端名字，取活动设备。未配对为空串。 */
+    val peerName: String get() = active()?.peerName ?: ""
+
+    val peerId: String get() = active()?.peerId ?: ""
+
+    /** 对端设备画像，配对握手时由对方自报。 */
+    val peerVersion: String get() = active()?.peerVersion ?: "—"
+    val peerPlatform: String get() = active()?.peerPlatform ?: "—"
+    val peerKernel: String get() = active()?.peerKernel ?: "—"
+
+    /** 活动设备的配对密钥；未配对返回 null。 */
+    fun pairKey(): ByteArray? = active()?.pairKey
+
+    fun pairedAt(): Long = active()?.pairedAt ?: 0L
+
+    /**
+     * 记一条配对结果。已存在同一 peerId 就更新并提到最前（重新配对=刷新密钥），
+     * 超过四台时挤掉最久没配的那条。新配的自动成为活动设备。
+     */
     fun save(
         peerId: String,
         peerName: String,
@@ -60,19 +94,47 @@ class PairStore(context: Context) {
         peerPlatform: String = "—",
         peerKernel: String = "—",
     ) {
-        sp.edit()
-            .putString(KEY_PEER_ID, peerId)
-            .putString(KEY_PEER_NAME, peerName)
-            .putString(KEY_PAIR_KEY, Base64.encodeToString(key, Base64.NO_WRAP))
-            .putLong(KEY_PAIRED_AT, System.currentTimeMillis())
-            .putString(KEY_PEER_VERSION, peerVersion)
-            .putString(KEY_PEER_PLATFORM, peerPlatform)
-            .putString(KEY_PEER_KERNEL, peerKernel)
-            .apply()
+        val fresh = Device(
+            peerId = peerId,
+            peerName = peerName,
+            peerVersion = peerVersion,
+            peerPlatform = peerPlatform,
+            peerKernel = peerKernel,
+            pairKey = key,
+            pairedAt = System.currentTimeMillis(),
+        )
+        val rest = devices().filterNot { it.peerId == peerId }
+        val next = (listOf(fresh) + rest).take(MAX_DEVICES)
+        write(next, activeId = peerId)
     }
 
-    /** 解除配对：只删配对记录，本机 id 留着（换一对时 SAS 里仍是同一台设备）。 */
+    /**
+     * 把活动设备切到某台。
+     *
+     * 调用方拿到返回的记录后要接着 `Pairing.usePairKey(d.pairKey)`，并把热点口令
+     * 换成 `Pairing.apPassphrase(d.pairKey)`：每台设备的口令不同，切了设备不换口令
+     * 就连不上对方的热点。
+     */
+    fun setActive(peerId: String): Device? {
+        val d = devices().firstOrNull { it.peerId == peerId } ?: return null
+        sp.edit().putString(KEY_ACTIVE_ID, peerId).apply()
+        return d
+    }
+
+    /** 解绑某一台（只删它，其余保留）。 */
+    fun remove(peerId: String) {
+        val left = devices().filterNot { it.peerId == peerId }
+        val activeId = if (sp.getString(KEY_ACTIVE_ID, "") == peerId) {
+            left.firstOrNull()?.peerId ?: ""
+        } else {
+            sp.getString(KEY_ACTIVE_ID, "") ?: ""
+        }
+        write(left, activeId)
+    }
+
+    /** 全部解绑，本机 id 留着（换一对时 SAS 里仍是同一台设备）。 */
     fun clear() {
+        write(emptyList(), activeId = "")
         sp.edit()
             .remove(KEY_PEER_ID)
             .remove(KEY_PEER_NAME)
@@ -84,9 +146,78 @@ class PairStore(context: Context) {
             .apply()
     }
 
+    // ── 内部 ──────────────────────────────────────────────────────────────
+
+    private fun write(list: List<Device>, activeId: String) {
+        val arr = JSONArray()
+        list.forEach { d ->
+            arr.put(
+                JSONObject().apply {
+                    put("peerId", d.peerId)
+                    put("peerName", d.peerName)
+                    put("peerVersion", d.peerVersion)
+                    put("peerPlatform", d.peerPlatform)
+                    put("peerKernel", d.peerKernel)
+                    put("pairKey", Base64.encodeToString(d.pairKey, Base64.NO_WRAP))
+                    put("pairedAt", d.pairedAt)
+                }
+            )
+        }
+        sp.edit()
+            .putString(KEY_DEVICES, arr.toString())
+            .putString(KEY_ACTIVE_ID, activeId)
+            .apply()
+    }
+
+    private fun decode(raw: String): List<Device> {
+        val arr = JSONArray(raw)
+        val out = ArrayList<Device>(arr.length())
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val key = o.optString("pairKey", "")
+            val bytes = runCatching { Base64.decode(key, Base64.NO_WRAP) }.getOrNull() ?: continue
+            out.add(
+                Device(
+                    peerId = o.optString("peerId", ""),
+                    peerName = o.optString("peerName", ""),
+                    peerVersion = o.optString("peerVersion", "—"),
+                    peerPlatform = o.optString("peerPlatform", "—"),
+                    peerKernel = o.optString("peerKernel", "—"),
+                    pairKey = bytes,
+                    pairedAt = o.optLong("pairedAt", 0L),
+                )
+            )
+        }
+        return out
+    }
+
+    /** 老版本单条结构 → 列表一条，并顺手写成新格式。 */
+    private fun migrateLegacy(): Device? {
+        val keyB64 = sp.getString(KEY_PAIR_KEY, null) ?: return null
+        val key = runCatching { Base64.decode(keyB64, Base64.NO_WRAP) }.getOrNull() ?: return null
+        val d = Device(
+            peerId = sp.getString(KEY_PEER_ID, "") ?: "",
+            peerName = sp.getString(KEY_PEER_NAME, "") ?: "",
+            peerVersion = sp.getString(KEY_PEER_VERSION, "—") ?: "—",
+            peerPlatform = sp.getString(KEY_PEER_PLATFORM, "—") ?: "—",
+            peerKernel = sp.getString(KEY_PEER_KERNEL, "—") ?: "—",
+            pairKey = key,
+            pairedAt = sp.getLong(KEY_PAIRED_AT, 0L),
+        )
+        write(listOf(d), activeId = d.peerId)
+        return d
+    }
+
     companion object {
+        /** 首页一列最多放得下四台，再多就该做二级页了。 */
+        const val MAX_DEVICES = 4
+
         private const val NAME = "androidshare_pair"
         private const val KEY_DEVICE_ID = "deviceId"
+        private const val KEY_DEVICES = "devices"
+        private const val KEY_ACTIVE_ID = "activeId"
+
+        // 老字段：只用于迁移，迁移后不再写
         private const val KEY_PEER_ID = "peerId"
         private const val KEY_PEER_NAME = "peerName"
         private const val KEY_PAIR_KEY = "pairKey"

@@ -10,6 +10,7 @@ import android.util.Log
 import com.androidshare.home.AppSettings
 import com.androidshare.home.LinkService
 import com.androidshare.net.sleepQuietly
+import com.androidshare.pair.PairStore
 import com.androidshare.share.AppState
 import java.io.BufferedReader
 import java.util.concurrent.Executors
@@ -38,6 +39,9 @@ class SoftApHostService : Service() {
     private var whitelistApplied = false
     private var allowedMac: String = ""
 
+    /** 当前活动设备的配对记录；热点名和口令都由它的 pairKey 派生。 */
+    private val store by lazy { PairStore(this) }
+
     /** 当前实际生效的白名单目标，用来避免每轮看护都重写一遍规则。 */
     private var appliedMac: String = ""
 
@@ -50,7 +54,11 @@ class SoftApHostService : Service() {
             // 所以这里是常驻看护——掉了重新顶上，每轮把 NAT 补齐（幂等）。
             while (!Thread.currentThread().isInterrupted) {
                 if (!ensureApUp(s)) notify("热点未能开启，稍后重试")
-                if (!sleepQuietly(WATCHDOG_MS)) return@execute
+                // 每轮 ensureApUp 要问 `dumpsys tethering` 和 `cmd wifi`，全是找 system_server
+                // 要答案，频率太高就是往整机的负载上加码（这台平板内存本来就吃紧）。
+                // 通道已经连上时说明一切正常，把间隔拉开；还没连上才按 15 秒盯。
+                val settled = AppState.connected && AppState.apUp
+                if (!sleepQuietly(if (settled) SETTLED_MS else WATCHDOG_MS)) return@execute
             }
         }
         return START_STICKY
@@ -58,12 +66,33 @@ class SoftApHostService : Service() {
 
     /** 确保热点在跑、IP 拿到、NAT 与白名单就位。返回本轮是否成功。 */
     private fun ensureApUp(s: AppSettings): Boolean {
+        // 热点名由配对的 pairKey 派生，换了活动设备就会变。老热点还在跑的时候不能
+        // 直接认领——平板是拿着**新名字**去找的，认领了老热点它永远找不到，界面就
+        // 一直停在"等待对方连接"。所以名字一变就先关掉，让下面重开。
+        val want = ApIdentity.ssid(store)
+        if (s.apSsidInUse.isNotBlank() && s.apSsidInUse != want) {
+            Log.i(TAG, "热点名 ${s.apSsidInUse} → $want，重建热点")
+            sh("cmd wifi stop-softap")
+            s.apSsidInUse = ""
+            apIface = null
+            if (!sleepQuietly(800)) return false
+        }
+
         var iface = apIface
         if (iface == null || !isApUp(iface)) {
+            // 服务被系统重启、App 重装之后，内存里的接口名丢了，但热点可能还在跑
+            // （平板正连着）。这时候直接走 startAp 会先 stop-softap，把对端踢下线；
+            // 更糟的是"已在运行"时 start 返回失败，整轮 ensureApUp 直接 return false，
+            // 后面的 ARP 学习永远不执行 —— 界面就一直卡在"等对端"。
+            // 所以先认领现成的 AP 接口，认不出来才重新开。
+            iface = adoptExistingAp()
+            if (iface != null) Log.i(TAG, "认领已有热点接口 $iface")
+        }
+        if (iface == null) {
             if (!startAp(s)) return false
             iface = waitForApIface(15000) ?: return false
-            apIface = iface
         }
+        apIface = iface
         waitForIp(iface, 15000)
         val upstream = upstreamIface() ?: return false
         applyNat(iface, upstream)
@@ -95,13 +124,36 @@ class SoftApHostService : Service() {
         }
 
         val who = appliedMac.ifEmpty { "等待客户端接入" }
-        Log.i(TAG, "热点就绪 iface=$iface ip=$apIp 上游=$upstream 白名单=$who 对端=${AppState.peerIp.ifEmpty { "?" }}")
-        notify("热点已开 · $apIp · $who")
+        Log.i(TAG, "热点就绪 ssid=${s.apSsidInUse} iface=$iface ip=$apIp 上游=$upstream 白名单=$who 对端=${AppState.peerIp.ifEmpty { "?" }}")
+        notify("热点已开 · ${s.apSsidInUse} · $apIp · $who")
         return true
     }
 
     private fun isApUp(iface: String): Boolean =
         sh("dumpsys tethering | grep '$iface - TetheredState'").isNotBlank()
+
+    /**
+     * 认领一个已经在跑的热点接口。
+     *
+     * 判断依据只有两条：名字是 wlan/ap 开头、**不是**默认路由接口（默认路由那个是
+     * 上网用的 client 口），且确实拿到了 IPv4。这样不必依赖 tethering 的状态字符串
+     * ——进程重启后 `apIface` 是空的，`isApUp(null)` 也无从判断。
+     */
+    private fun adoptExistingAp(): String? {
+        val defIface = Regex("""dev\s+(\S+)""")
+            .find(sh("ip route get 8.8.8.8"))
+            ?.groupValues?.get(1)
+        val re = Regex("""^\d+:\s+([^:\s]+)\s+inet\s+(\d+\.\d+\.\d+\.\d+)/""", RegexOption.MULTILINE)
+        val cands = re.findAll(sh("ip -4 -o addr show"))
+            .map { it.groupValues[1] to it.groupValues[2] }
+            .filter { (name, _) ->
+                (name.startsWith("wlan") || name.startsWith("ap")) && name != defIface
+            }
+            .toList()
+        // 热点网段就在 172.16.242.x：优先它，其次任意一个非默认路由的 wlan 口
+        return cands.firstOrNull { it.second.startsWith("172.16.242.") }?.first
+            ?: cands.firstOrNull()?.first
+    }
 
     /** 上游数据口：问内核去 8.8.8.8 从哪个接口出。换 SIM 时接口名会变，不能写死 rmnet_data2。 */
     private fun upstreamIface(): String? =
@@ -129,9 +181,14 @@ class SoftApHostService : Service() {
         // 先清掉上一次可能残留的热点，否则 start 会因为已经在跑而返回失败
         sh("cmd wifi stop-softap")
         if (!sleepQuietly(800)) return false
-        val out = sh("cmd wifi start-softap ${AppSettings.AP_SSID} wpa2 ${s.apPassphrase} -b 2")
-        Log.i(TAG, "start-softap -> $out")
-        return !out.contains("Invalid args") && !out.contains("Exception")
+        // 名字和口令都从 pairKey 派生：两端不传参也能算出同一个，配对成功即同步。
+        val ssid = ApIdentity.ssid(store)
+        val pwd = ApIdentity.passphrase(store, s.apPassphrase)
+        val out = sh("cmd wifi start-softap $ssid wpa2 $pwd -b 2")
+        Log.i(TAG, "start-softap $ssid -> $out")
+        val ok = !out.contains("Invalid args") && !out.contains("Exception")
+        if (ok) s.apSsidInUse = ssid
+        return ok
     }
 
     /** 热点接口名不固定（这台是 wlan2），按 ip link 里 UP 而 wlan0 之外的 wlan 找。 */
@@ -250,22 +307,16 @@ class SoftApHostService : Service() {
     }
 
     /**
-     * 跑一条 root 命令，带 20 秒超时。
+     * 跑一条 root 命令。
      *
-     * 不设界很危险：Magisk 万一弹授权框、或者 cmd wifi 卡住，线程就永久挂在
-     * p.waitFor() 上，看护循环从此不动，表现为「热点关了再也不回来」。
-     * 这些命令输出都很短，先等退出再读流不会撑满管道缓冲。
+     * 走 [RootShell] 的常驻会话，不再每条命令 `su -c` 一次 —— Magisk 每被调一次都要
+     * fork 一个 `content call ... magisk.provider` 的 app_process（整台机一个核），
+     * 看护循环每轮两三条，足以把低内存的整机拖到卡死。会话自带超时，不会挂死线程。
      */
-    private fun sh(cmd: String): String = runCatching {
-        val p = ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start()
-        if (!p.waitFor(SHELL_TIMEOUT_SEC, TimeUnit.SECONDS)) {
-            p.destroyForcibly()
-            Log.w(TAG, "shell 超时: $cmd")
-        }
-        val out = p.inputStream.bufferedReader().use(BufferedReader::readText)
-        out.trim()
-    }.getOrElse {
-        Log.w(TAG, "shell 失败: ${it.message}")
+    private fun sh(cmd: String): String = try {
+        RootShell.exec(cmd, SHELL_TIMEOUT_SEC).trim()
+    } catch (t: Throwable) {
+        Log.w(TAG, "shell 失败: ${t.message}")
         ""
     }
 
@@ -310,6 +361,9 @@ class SoftApHostService : Service() {
 
         /** 看护周期。自动认客户端也靠它：平板连上来后最多这么久就被信任放行。 */
         private const val WATCHDOG_MS = 15_000L
+
+        /** 通道已连上之后的看护间隔。 */
+        private const val SETTLED_MS = 60_000L
 
         /** 单条 root 命令的上限，防止 su 卡住把看护线程挂死。 */
         private const val SHELL_TIMEOUT_SEC = 20L

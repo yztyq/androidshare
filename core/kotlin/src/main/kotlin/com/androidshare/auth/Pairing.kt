@@ -90,6 +90,31 @@ object Pairing {
     }
 
     /**
+     * 配对之后软 AP 的 SSID，同样由配对密钥派生，形如 `AS-3f9a2c`。
+     *
+     * 为什么连名字也要派生：固定的 "AndroidShare" 会让周围所有人都认得"这是同一套
+     * 软件"，日积月累还能被认成"某人的设备"。派生出来的名字每对设备各不相同、
+     * 换个对端就换一个，别人看到只是一串看不懂的随机串。
+     *
+     * 这也顺手解决了隐藏 SSID 的死结：隐藏 AP 在 Android 客户端侧连不上——把
+     * WifiConfigStore 里的 hiddenSSID 改成 true 后一开 Wi-Fi 就被 framework 覆盖回
+     * false，走不通。改成"可见但名字不认识、口令靠 pairKey 派生"，既省掉隐藏的
+     * 麻烦，也达到"别人搜到也用不了、也认不出"的目的。
+     *
+     * 取 3 字节（6 位十六进制）而不用更长：SSID 太短会撞车，太长在对方系统里
+     * 显示被截断；6 位仍有 1600 万种，邻居撞上同一串的概率可以忽略。
+     */
+    fun apSsid(key: ByteArray): String {
+        val d = java.security.MessageDigest.getInstance("SHA-256").apply {
+            update(key)
+            update("androidshare/ssid/v1".toByteArray())
+        }.digest()
+        val sb = StringBuilder("AS-")
+        for (i in 0 until 3) sb.append("%02x".format(d[i]))
+        return sb.toString()
+    }
+
+    /**
      * 预热。
      *
      * 手机侧是在 onStartCommand 的主线程上构造 [com.androidshare.transport.CshrLink]

@@ -109,10 +109,8 @@ class P2pHostService : Service(), P2pLink.Listener {
     }
 
     private fun sh(cmd: String): String = runCatching {
-        val p = ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start()
-        val out = p.inputStream.bufferedReader().use(BufferedReader::readText)
-        p.waitFor()
-        out.trim()
+        // 走常驻会话：P2P 这条路已废弃，但别再留一处处处 fork Magisk 进程的写法
+        RootShell.exec(cmd, 15).trim()
     }.getOrElse {
         Log.w(TAG, "shell 失败: ${it.message}")
         ""

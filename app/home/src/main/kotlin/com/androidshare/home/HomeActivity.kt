@@ -16,6 +16,7 @@ import android.util.Log
 import android.view.View
 import android.widget.EditText
 import android.widget.ImageView
+import android.widget.LinearLayout
 import android.widget.RadioGroup
 import android.widget.TextView
 import android.widget.Toast
@@ -81,12 +82,39 @@ class HomeActivity : Activity() {
     /** 蓝牙只做发现与交换 IP，不做数据传输，见 BlePair 的类注释。 */
     private val ble by lazy { BlePair(this) }
 
+    /** 二次连接的请示/许可：一律先问过对端，才允许开热点建通道。 */
+    private val consent by lazy { ConsentRunner(ble, pairStore) }
+
     /** 一次只能有一个配对流程在跑：端口是独占的，两个 agent 会互相把 bind 抢掉。 */
     private var pairAgent: PairAgent? = null
     private var pairDialog: AlertDialog? = null
 
     /** 本端是否正在广播等人连进来（点了扫描才开，扫完就关）。 */
     private var beaconOn = false
+
+    /** 上一次由前台补起链路服务的时间，用来限频（对端没起时不至于每秒打一次）。 */
+    private var linkTryAt = 0L
+
+    /**
+     * 右列设备列表的当前状态指纹。
+     *
+     * refresh() 每秒跑一次，若每次都重建那几行，手指正按在行上时 View 会被换掉，
+     * ACTION_UP 就丢了——表现成"按钮时灵时不灵"。所以只有内容真变了才重建。
+     */
+    private var peerSig: String? = null
+
+    /**
+     * 巡检里会被反复问到、但其实一辈子不变的东西，问一次就记住。
+     *
+     * `hasSystemFeature` 是同步 binder 到 PackageManagerService：系统一忙，它就跟着慢，
+     * 而它每秒被问一次，等于把一个外部延迟直接挂到我们主线程上。
+     */
+    private val localTelephony: Boolean by lazy {
+        packageManager.hasSystemFeature(PackageManager.FEATURE_TELEPHONY)
+    }
+
+    private val colPeer: View by lazy { findViewById(R.id.col_peer) }
+    private val boxPeer: LinearLayout by lazy { findViewById(R.id.peer_list) }
 
     /** 被动侧的配对状态机：被连进来时用，和主动侧的 [pairAgent] 分开，互不打断。 */
     private var hostAgent: PairAgent? = null
@@ -128,7 +156,6 @@ class HomeActivity : Activity() {
         btnPair.setOnClickListener { onPairClick() }
         btnBeacon = findViewById(R.id.btn_beacon)
         btnBeacon.setOnClickListener { onBeaconClick() }
-        findViewById<View>(R.id.btn_disconnect).setOnClickListener { disconnectAll() }
 
         // 这里只把"我能告诉别人什么"准备好，不开广播、不开监听。
         // 没配对之前蓝牙、热点、Wi-Fi 一概不碰——配对这台机器单独就能完成，
@@ -141,12 +168,16 @@ class HomeActivity : Activity() {
         findViewById<View>(R.id.card_net).setOnClickListener { onNetClick() }
         findViewById<View>(R.id.card_call).setOnClickListener {
             ensureChannel {
-                if (AppState.callText.isNotEmpty()) toast(AppState.callText) else toast("通道已就绪，平板可直接拨号")
+                AppState.callOn = true
+                if (AppState.callText.isNotEmpty()) toast(AppState.callText) else toast("通话共享已开启，平板可直接拨号")
+                refresh()
             }
         }
         findViewById<View>(R.id.card_sms).setOnClickListener {
             ensureChannel {
-                if (AppState.smsText.isNotEmpty()) toast(AppState.smsText) else toast("通道已就绪，短信会同步到平板")
+                AppState.smsOn = true
+                if (AppState.smsText.isNotEmpty()) toast(AppState.smsText) else toast("短信共享已开启，短信会同步到平板")
+                refresh()
             }
         }
 
@@ -165,10 +196,22 @@ class HomeActivity : Activity() {
     override fun onResume() {
         super.onResume()
         refresh()
+        // 已配对就待命：对端点「建立连接」时要能立刻问到我。
+        // 不待命的话，对端只能看到「对端未响应」，用户会以为功能坏了。
+        if (pairStore.isPaired && !consent.isServing) {
+            consent.startServing { ask -> showConsentAsk(ask) }
+        }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        // 授权框得点在首页上才算数，Activity 看不见时就不占着广播了
+        consent.stopServing()
     }
 
     override fun onDestroy() {
         ui.removeCallbacks(tick)
+        consent.stopServing()
         // 配对通道不能留在后台：它占着蓝牙收发，Activity 走了就该收
         pairAgent?.cancel()
         pairAgent = null
@@ -183,7 +226,9 @@ class HomeActivity : Activity() {
     private val tick = object : Runnable {
         override fun run() {
             refresh()
-            ui.postDelayed(this, 1000)
+            // 两秒巡检一次。这些状态都是秒级的事，一秒一次换不来更多信息。
+            // 点亮/熄灭的那一刻各条链路会主动调 refresh()，不靠这里兜。
+            ui.postDelayed(this, 2000)
         }
     }
 
@@ -201,13 +246,46 @@ class HomeActivity : Activity() {
             }
         }
 
-        subTitle.text = when {
-            on && AppState.peerName.isNotBlank() -> "通信共享 · 已连接${AppState.peerName}"
+        // 「想连但还没连上」时由前台补一脚：从后台服务里再去起另一个前台服务，
+        // Android 12+ 会按"后台启动"拒掉——手机一锁屏就复现，表现成点了没反应。
+        // Activity 可见时启动是允许的，所以在这里兜。5 秒一次，对端迟迟不来也不至于打转。
+        // 地址优先用服务刚学到的 ARP 值，没有就退回上次连过的地址（同一台平板重连时不变）。
+        val reachable = AppState.peerIp.ifBlank { settings.host }
+        // 只有手机（发送端）往外连；平板是接收端，它一主动连就会连到自己头上。
+        // 地址为空也照样起：服务自己会站住等 ARP 把地址等出来（以前这里要求地址非空，
+        // 地址没学到时按钮点了就完全没动作）。
+        if (settings.isSender && settings.wantChannel && !AppState.connected && !AppState.casting) {
+            val now = System.currentTimeMillis()
+            if (now - linkTryAt > 8000) {
+                linkTryAt = now
+                runCatching {
+                    startForegroundService(LinkService.startIntent(this, reachable, settings.port))
+                }.onFailure { Log.w(TAG, "前台补起链路失败：${it.message}") }
+            }
+        }
+
+        // 平板侧的对称兜底：热点看护在通道通了之后会自己退场（省一个前台服务和一条线程），
+        // 真断了（AppState 回到未连接）就在前台把它重新拉起来，否则热点掉了没人管。
+        if (!settings.isSender && settings.wantChannel && !AppState.connected && !AppState.apUp) {
+            val now = System.currentTimeMillis()
+            if (now - linkTryAt > 8000) {
+                linkTryAt = now
+                runCatching {
+                    startForegroundService(Intent(this, SoftApClient::class.java))
+                    AppState.apUp = true
+                }.onFailure { Log.w(TAG, "前台补起热点看护失败：${it.message}") }
+            }
+        }
+        // 同样只在内容变化时才写：setText 每次都会触发一次 layout pass，
+        // 每秒无条件写一遍，主线程就一直在做无意义的排版。
+        val statusText = when {
+            on && AppState.peerName.isNotBlank() -> "通信共享 · 已连接 ${AppState.peerName}"
             on -> "通信共享 · 已连接"
             AppState.casting -> "通信共享 · 正在发送"
             AppState.receiving -> "通信共享 · 等待对方连接"
             else -> "通信共享 · 未连接"
         }
+        if (subTitle.text?.toString() != statusText) subTitle.text = statusText
 
         // 网络共享：隧道开着、链路也在，两件事都真才点亮
         val netOn = AppState.netSharing && AppState.connected
@@ -222,23 +300,27 @@ class HomeActivity : Activity() {
         //   发送端 = 拿我自己的 SIM 出去，看本机有没有 telephony；
         //   接收端 = 借用对方的 SIM，看对端 HELLO 声明的能力位。
         // 一律只看对端的话，手机明明插着卡却会显示"对方未声明语音能力"。
-        val localTelephony = packageManager.hasSystemFeature(PackageManager.FEATURE_TELEPHONY)
-        val voice = on && (
+        val localTelephony = this.localTelephony
+        val voiceCap = on && (
             if (settings.isSender) localTelephony
             else (AppState.peerCaps and CshrFrame.CAP_VOICE) != 0
             )
-        val sms = on && (
+        val smsCap = on && (
             if (settings.isSender) localTelephony
             else (AppState.peerCaps and CshrFrame.CAP_SMS) != 0
             )
+        // 通道通了只代表"这条能力可以用"，点亮要用户自己点开这张卡
+        val voice = voiceCap && AppState.callOn
+        val sms = smsCap && AppState.smsOn
 
         setFeature(
             iconCall, dotCall, subCall, voice,
             when {
                 voice && AppState.callText.isNotEmpty() -> AppState.callText
-                voice -> "已连接"
+                voice -> "已开启"
+                voiceCap -> "通道已就绪 · 点此开启"
                 on -> "对方未声明语音能力"
-                else -> "需在手机侧授权"
+                else -> "需先连上手机"
             },
         )
 
@@ -246,45 +328,222 @@ class HomeActivity : Activity() {
             iconSms, dotSms, subSms, sms,
             when {
                 sms && AppState.smsText.isNotEmpty() -> AppState.smsText.take(18)
-                sms -> "已连接"
+                sms -> "已开启"
+                smsCap -> "通道已就绪 · 点此开启"
                 on -> "对方未声明短信能力"
-                else -> "需在手机侧授权"
+                else -> "需先连上手机"
             },
         )
 
-        val castOn = AppState.casting || AppState.receiving
+        // 投屏：只有真的在收发画面才点亮。监听端开着、通道通了都只是"可以投"，不算开着。
+        val castOn = AppState.casting || AppState.mirroring
         setFeature(
             iconCast, dotCast, subCast, castOn,
             when {
                 AppState.casting -> "正在发送"
-                AppState.receiving -> "正在接收"
-                else -> "未连接"
+                AppState.mirroring -> "正在接收"
+                on -> "通道已就绪 · 点此投屏"
+                else -> "需先连上手机"
             },
         )
 
-        btnPair.text = getString(
-            if (pairStore.isPaired) R.string.pair_action_paired else R.string.pair_scan,
-        )
+        // 配对入口永远是「配对扫描」：配对完成之后点它也不藏起来，
+        // 只是改成弹设备信息（里面有取消配对），否则配对完就找不到重新配的路了。
+        // 只在字面真变了才写。TextView.setText 收到一个新构造的相同字符串时不会短路，
+        // 一路 requestLayout + invalidate 走到底；这块屏 2944×1840 一次全刷就是几十毫秒，
+        // 每秒刷一遍，主线程就长期挂在这上面。
+        val pairLabel = getString(R.string.pair_scan)
+        if (btnPair.text?.toString() != pairLabel) btnPair.text = pairLabel
 
         // 广播开关：开着就写着"关闭广播"，一眼能看出来现在能不能被别人扫到
-        btnBeacon.text = getString(
-            when {
-                pairStore.isPaired -> R.string.pair_action_paired
-                beaconOn -> R.string.beacon_off
-                else -> R.string.beacon_on
-            },
-        )
-        btnBeacon.alpha = if (pairStore.isPaired) 0.5f else 1f
+        val beaconLabel = getString(if (beaconOn) R.string.beacon_off else R.string.beacon_on)
+        if (btnBeacon.text?.toString() != beaconLabel) btnBeacon.text = beaconLabel
 
-        // 右列填配对设备：没配对就明确写"未配对"，别留一片空白让人猜
-        val paired = pairStore.isPaired
-        findViewById<TextView>(R.id.peer_model).text =
-            if (paired) pairStore.peerName.ifBlank { getString(R.string.peer_none) }
-            else getString(R.string.peer_none)
-        findViewById<TextView>(R.id.peer_version).text = if (paired) pairStore.peerVersion else "—"
-        findViewById<TextView>(R.id.peer_platform).text = if (paired) pairStore.peerPlatform else "—"
-        findViewById<TextView>(R.id.peer_kernel).text = if (paired) pairStore.peerKernel else "—"
-        findViewById<View>(R.id.btn_disconnect).visibility = if (paired) View.VISIBLE else View.GONE
+        // 右列填历史配对设备：一台都没有就把整列收起来
+        showPeerList()
+    }
+
+    // ------------------------------------------------------------ 配对设备列表
+
+    /**
+     * 右列：历史配对过的设备，最近配的在上，最多四台。
+     *
+     * 每行三件事：绿点/红点（这台现在连没连上）、名字与状态、这一台自己的
+     * 「建立连接 / 断开连接」。通道同一时刻只有一条，所以只有"活动设备且链路在"
+     * 那一行是绿的，其余都是红的——这也顺带回答了"我到底连着谁"。
+     */
+    private fun showPeerList() {
+        val col = colPeer
+        val box = boxPeer
+        val list = pairStore.devices()
+        val activeId = pairStore.active()?.peerId ?: ""
+
+        // 内容没变就什么都不做，免得每秒重建把手上的点击打断
+        val sig = buildString {
+            append(if (AppState.connected) "1" else "0").append('|').append(activeId)
+            list.forEach {
+                append(';').append(it.peerId).append(',').append(it.peerName)
+                    .append(',').append(it.pairedAt)
+            }
+        }
+        if (sig == peerSig) return
+        peerSig = sig
+
+        box.removeAllViews()
+        if (list.isEmpty()) {
+            col.visibility = View.GONE
+            return
+        }
+        col.visibility = View.VISIBLE
+
+        list.forEach { d ->
+            val row = layoutInflater.inflate(R.layout.item_peer_device, box, false)
+            // 绿点只在"这就是活动设备，且链路确实通了"时亮；断开后立刻回红
+            val linked = AppState.connected && d.peerId == activeId
+            row.findViewById<View>(R.id.dot)
+                .setBackgroundResource(if (linked) R.drawable.dot_online else R.drawable.dot_offline)
+            row.findViewById<TextView>(R.id.name).text = d.peerName.ifBlank { "对端设备" }
+            row.findViewById<TextView>(R.id.state).text = if (linked) {
+                val plat = d.peerPlatform.takeIf { it.isNotBlank() && it != "—" }
+                if (plat != null) "已连接 · $plat" else "已连接"
+            } else {
+                val at = fmtPairedAt(d.pairedAt)
+                if (at.isNotEmpty()) "未连接 · 配对 $at" else "未连接"
+            }
+
+            val action = row.findViewById<TextView>(R.id.action)
+            action.text = getString(if (linked) R.string.disconnect else R.string.connect_action)
+            action.setOnClickListener { switchPeer(d.peerId, linked) }
+            // 长按看这台是谁、解绑它（解绑只动这一条，其余保留）
+            row.setOnLongClickListener {
+                showPairedInfo(d.peerId)
+                true
+            }
+            box.addView(row)
+        }
+    }
+
+    /**
+     * 点某台设备的「建立连接 / 断开连接」。
+     *
+     * 连着的那台点断开就是断链路；没连的点建立，先把活动设备切到它——每台的
+     * 配对密钥不同，热点口令由密钥派生，切了设备不换密钥就连不上人家 —— 再建通道。
+     * 如果当前正连着另一台，先静默收掉旧链路，避免两条同时挂着打架。
+     */
+    private fun switchPeer(peerId: String, linked: Boolean) {
+        val t0 = android.os.SystemClock.elapsedRealtime()
+        if (linked) {
+            disconnectAll()
+            Log.i("ASTime", "disconnectAll +${android.os.SystemClock.elapsedRealtime() - t0}ms")
+            return
+        }
+        if (AppState.connected || AppState.apUp) {
+            val old = pairStore.active()?.peerId
+            if (old != null && old != peerId) {
+                Log.i(TAG, "切换活动配对设备：$old → $peerId，先收掉旧链路")
+                silentDisconnect()
+                Log.i("ASTime", "  silentDisconnect +${android.os.SystemClock.elapsedRealtime() - t0}ms")
+            }
+        }
+        val d = pairStore.setActive(peerId) ?: return
+        syncActiveKey(d)
+        Log.i("ASTime", "  setActive+syncKey +${android.os.SystemClock.elapsedRealtime() - t0}ms")
+        // 不清 settings.host：它就是"上次连过的地址"，同一个热点里地址一般不变，
+        // 清掉会让手机侧只能干等 ARP 学习，表现成点了「建立连接」半天没反应。
+        // 真换了网段也不要紧，服务学到 ARP 后 AppState.peerIp 优先于它。
+
+        // 先问、后连：对方点了同意才开热点/连热点。
+        // 授权待命和配对广播共用同一个 GATT server，问之前先把自己的待命收掉，
+        // 否则对端一写进来就被"待命"那条吃掉，永远等不到应答。
+        val who = d.peerName.ifBlank { "对端设备" }
+        consent.stopServing()
+        toast("已向「$who」请求建立连接，等待对方确认")
+        Log.i(TAG, "向 $peerId 发起建连请求（蓝牙信令）")
+        consent.request(peerId) { outcome ->
+            when (outcome) {
+                ConsentRunner.Outcome.ACCEPTED -> {
+                    toast("「$who」已同意，正在建通道")
+                    ensureChannel()
+                    Log.i("ASTime", "  ensureChannel +${android.os.SystemClock.elapsedRealtime() - t0}ms")
+                }
+
+                ConsentRunner.Outcome.REJECTED -> {
+                    toast("「$who」拒绝了本次连接请求")
+                    AppState.connected = false
+                }
+
+                ConsentRunner.Outcome.NO_PEER ->
+                    toast("没扫到对端：请确认对方 App 开着并停在首页")
+
+                ConsentRunner.Outcome.TIMEOUT ->
+                    toast("对端未响应：请确认对方 App 在前台")
+            }
+            // 问完（无论结果）回到待命，否则下一次对端来请求就没人应答了
+            if (pairStore.isPaired && !isFinishing && !consent.isServing) {
+                consent.startServing { ask -> showConsentAsk(ask) }
+            }
+            refresh()
+        }
+    }
+
+    /**
+     * 对端来请求建连：问人。
+     *
+     * 验证码两端显示同一个，用户对一眼再点同意。码对不上就是有人在中间动报文——
+     * 这比"发起方生成一个码发过来"可靠，因为中间人改 nonce 只会让两端算出的码不同。
+     */
+    private fun showConsentAsk(ask: ConsentRunner.Ask) {
+        if (isFinishing) return
+        val name = ask.peerName.ifBlank { "对端设备" }
+        AlertDialog.Builder(this)
+            .setTitle("「$name」请求建立连接")
+            .setMessage(
+                "验证码  ${ask.code}\n\n" +
+                    "请确认对方屏幕上显示的是同一组数字，再点同意。\n" +
+                    "同意之后才会开热点、建通道。",
+            )
+            .setPositiveButton("同意") { _, _ ->
+                ask.respond(true)
+                toast("已同意，正在建通道")
+                ensureChannel()
+            }
+            .setNegativeButton("拒绝") { _, _ ->
+                ask.respond(false)
+                toast("已拒绝本次连接请求")
+            }
+            .setCancelable(false)
+            .show()
+    }
+
+    /** 把 [PairStore.active] 的密钥与热点口令同步进认证层（配对成功、切换设备、解绑后都要走一遍）。 */
+    private fun syncActiveKey(d: PairStore.Device?) {
+        Pairing.usePairKey(d?.pairKey)
+        if (d == null) return
+        val pwd = Pairing.apPassphrase(d.pairKey)
+        if (settings.apPassphrase != pwd) settings.apPassphrase = pwd
+        Pairing.use(pwd)
+    }
+
+    /** 静默收链路：不提示、不清 wantChannel 之外的东西，给"切设备"用。 */
+    private fun silentDisconnect() {
+        stopService(ScreenCaptureService.stopIntent(this))
+        stopService(MirrorService.stopIntent(this))
+        startService(LinkService.stopIntent(this))
+        stopService(Intent(this, SoftApHostService::class.java))
+        stopService(Intent(this, SoftApClient::class.java))
+        stopService(Intent(this, P2pHostService::class.java))
+        stopService(Intent(this, P2pClient::class.java))
+        AppState.netSharing = false
+        AppState.apUp = false
+        AppState.casting = false
+        AppState.clearLink()
+    }
+
+    /** 配对时间压成"MM-dd HH:mm"，太长的串会把一行的状态挤断。 */
+    private fun fmtPairedAt(ms: Long): String {
+        if (ms <= 0) return ""
+        return java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.CHINA)
+            .format(java.util.Date(ms))
     }
 
     // ------------------------------------------------------------ 断开连接
@@ -307,12 +566,22 @@ class HomeActivity : Activity() {
 
         settings.wantChannel = false
         AppState.netSharing = false
+        AppState.apUp = false
         AppState.casting = false
         AppState.clearLink()
         toast("已断开连接")
         Log.i(TAG, "用户点了断开连接，链路与相关服务全部收掉")
         refresh()
     }
+
+    /**
+     * 每张卡上一次刷成什么样，用来去抖。
+     *
+     * [refresh] 每秒跑一次，而 `setBackgroundResource` 每次都会重新解析 drawable、
+     * 触发一次 invalidate。稳态下这四张卡的内容根本不变，却每秒重设 16 次属性，
+     * 白白把主线程和内存都拖住（这台平板内存本来就吃紧，整机一忙就"卡住"）。
+     */
+    private val featureSig = HashMap<View, String>()
 
     private fun setFeature(
         icon: ImageView,
@@ -321,6 +590,9 @@ class HomeActivity : Activity() {
         on: Boolean,
         text: String,
     ) {
+        val sig = "$on|$text"
+        if (featureSig[sub] == sig) return
+        featureSig[sub] = sig
         icon.setBackgroundResource(if (on) R.drawable.bg_tile else R.drawable.bg_tile_off)
         icon.imageTintList =
             ColorStateList.valueOf(getColor(if (on) R.color.accent else R.color.text_sub))
@@ -361,24 +633,28 @@ class HomeActivity : Activity() {
      */
     private fun ensureChannel(then: (() -> Unit)? = null) {
         if (!requirePaired()) return
+        val t0 = android.os.SystemClock.elapsedRealtime()
 
         // 记下这份愿望：对端晚接入时由 SoftApHostService 自动补连
         settings.wantChannel = true
 
         if (settings.isSender) {
-            if (!AppState.netSharing) {
+            if (!AppState.apUp) {
                 startForegroundService(Intent(this, SoftApHostService::class.java))
-                AppState.netSharing = true
+                AppState.apUp = true
+                Log.i("ASTime", "    startSoftApHost +${android.os.SystemClock.elapsedRealtime() - t0}ms")
                 toast("正在建通道：开热点 → 等对端接入")
             }
             connectWhenPeerArrives(then)
         } else {
-            if (!AppState.netSharing) {
+            if (!AppState.apUp) {
                 startForegroundService(Intent(this, SoftApClient::class.java))
-                AppState.netSharing = true
+                AppState.apUp = true
+                Log.i("ASTime", "    startSoftApClient +${android.os.SystemClock.elapsedRealtime() - t0}ms")
             }
             // 平板侧要有个监听端：ReceiverActivity 就是那个 CshrServer
-            if (!AppState.receiving) startReceiver()
+            if (!AppState.receiving) startReceiver(ui = false)
+            Log.i("ASTime", "    startReceiver +${android.os.SystemClock.elapsedRealtime() - t0}ms")
             toast(if (AppState.connected) "通道已就绪" else "正在接入热点，等待手机连入")
             then?.invoke()
         }
@@ -391,7 +667,9 @@ class HomeActivity : Activity() {
      * 由 SoftApHostService 每轮看护时从 `ip neigh` 刷新，最多等 [PEER_WAIT_SEC] 秒。
      */
     private fun connectWhenPeerArrives(then: (() -> Unit)? = null, waited: Int = 0) {
-        val ip = AppState.peerIp
+        // ARP 还没学到就先用上次连过的地址试一把：同一台平板重连时地址基本不变，
+        // 这样点了「建立连接」是立刻动，而不是干等一轮看护。
+        val ip = AppState.peerIp.ifBlank { settings.host }
         if (ip.isNotEmpty()) {
             startForegroundService(LinkService.startIntent(this, ip, settings.port))
             // 旧的手填路径也跟着补上，投屏卡片还在用它
@@ -422,9 +700,9 @@ class HomeActivity : Activity() {
         // 出画面的方向固定是 手机 → 平板，与谁点这张卡片无关。
         if (settings.isSender) {
             // 热点必须同时起来，否则平板无处可连；采集自带重连，平板后接入也能自己连上
-            if (!AppState.netSharing) {
+            if (!AppState.apUp) {
                 startForegroundService(Intent(this, SoftApHostService::class.java))
-                AppState.netSharing = true
+                AppState.apUp = true
             }
             settings.wantChannel = true
             val host = settings.host.ifBlank { AppState.peerIp }
@@ -520,15 +798,16 @@ class HomeActivity : Activity() {
         Log.i(TAG, "起采集服务 → ${settings.host}:${settings.port}")
     }
 
-    private fun startReceiver() {
+    private fun startReceiver(ui: Boolean = true) {
         // 接收端也得先把网段接上：没有这条通路，手机那边连不进来。
         // 放在这里而不是只在 ensureChannel 里，是因为投屏卡片直接就能走到这一步。
-        if (!settings.isSender && !AppState.netSharing) {
+        if (!settings.isSender && !AppState.apUp) {
             startForegroundService(Intent(this, SoftApClient::class.java))
-            AppState.netSharing = true
+            AppState.apUp = true
         }
-        // 画面是悬浮小窗，平板本身继续可用：不再跳一个占满屏幕的页面
-        startForegroundService(MirrorService.startIntent(this, settings.port))
+        // 画面是悬浮小窗，平板本身继续可用：不再跳一个占满屏幕的页面。
+        // 只建通道（ui=false）时不摆窗口——浮窗会压住主页右上的按钮，点不到「断开连接」。
+        startForegroundService(MirrorService.startIntent(this, settings.port, ui))
         AppState.receiving = true
     }
 
@@ -540,21 +819,22 @@ class HomeActivity : Activity() {
      */
     private fun onNetClick() {
         if (AppState.netSharing) {
-            stopService(Intent(this, SoftApHostService::class.java))
-            stopService(Intent(this, SoftApClient::class.java))
-            stopService(Intent(this, P2pHostService::class.java))
-            stopService(Intent(this, P2pClient::class.java))
-            // 通道也跟着收：没有网段就没有可用链路，留着只会一直重连
-            startService(LinkService.stopIntent(this))
-            settings.wantChannel = false
+            // 只关"共享"这一层：链路还在，通话 / 短信 / 投屏继续可用。
+            // 以前这里连软 AP 和链路一起收，等于顺手把通道断了。
             AppState.netSharing = false
-            toast("网络共享已关闭")
+            stopService(Intent(this, TunnelVpnService::class.java))
+            toast("网络共享已关闭（通道保留）")
             return
         }
-        // 网络共享就是"软 AP + 系统 NAT"这一层，它本来就属于通道本身，
-        // 所以和通话 / 短信走同一个入口，只是额外把隧道那一侧也带起来。
-        ensureChannel { toast("网络共享已开启") }
-        Log.i(TAG, "网络共享：走通道入口，角色=${if (settings.isSender) "网关" else "客户端"}")
+        // 共享跑在通道上：先有通道再谈共享，没连上就去建
+        if (!AppState.connected) {
+            AppState.netSharing = true
+            ensureChannel()
+            toast("正在建通道，连上后即开启网络共享")
+            return
+        }
+        AppState.netSharing = true
+        toast("网络共享已开启")
     }
 
     /** 旧路线保留：VpnService 隧道，暂时不再从这里启动。 */
@@ -573,24 +853,39 @@ class HomeActivity : Activity() {
      * 已经有配对记录时，点进来就是管理页（看是谁、解绑），不再无条件重新配对——
      * 否则手滑一次就把正常的关系覆盖掉了。
      */
+    /**
+     * 「配对扫描」永远能扫：配过一台不代表不给配第二台，右列那四台就是配出来的。
+     * 想解绑哪台，去右列长按那台。
+     */
     private fun onPairClick() {
-        if (pairStore.isPaired) showPairedInfo() else startScan()
+        // 配对要独占 GATT server 和广播：先让授权待命让位，否则对端写进来的
+        // 配对报文会被"待命"那条链接吃掉，配对永远停在等待。
+        consent.stopServing()
+        startScan()
     }
 
-    private fun showPairedInfo() {
-        val name = pairStore.peerName.ifBlank { "对端设备" }
-        val at = pairStore.pairedAt().let {
-            if (it <= 0) "" else java.text.SimpleDateFormat("M月d日 HH:mm", java.util.Locale.CHINA)
-                .format(java.util.Date(it))
+    /** 这台配对的详情与解绑。列表行里长按某台进来；不传就是当前活动设备。 */
+    private fun showPairedInfo(peerId: String? = null) {
+        val d = peerId?.let { id -> pairStore.devices().firstOrNull { it.peerId == id } }
+            ?: pairStore.active()
+        if (d == null) {
+            startScan()
+            return
         }
+        val name = d.peerName.ifBlank { "对端设备" }
+        val at = fmtPairedAt(d.pairedAt)
         AlertDialog.Builder(this)
             .setTitle("已配对")
-            .setMessage("已与「$name」配对${if (at.isNotEmpty()) "\n配对时间：$at" else ""}\n\n配对密钥用于链路认证，改热点口令不会影响它。")
-            .setPositiveButton("重新配对") { _, _ -> startScan() }
-            .setNeutralButton("解除配对") { _, _ ->
-                pairStore.clear()
-                Pairing.usePairKey(null)
-                toast("已解除配对，认证回到口令派生")
+            .setMessage(
+                "已与「$name」配对${if (at.isNotEmpty()) "\n配对时间：$at" else ""}\n\n" +
+                    "配对密钥用于链路认证，改热点口令不会影响它。",
+            )
+            .setPositiveButton("解绑这台") { _, _ ->
+                pairStore.remove(d.peerId)
+                // 解完可能换了活动设备，密钥与热点口令都要跟着换；链路先静默收掉
+                if (AppState.connected || AppState.apUp) silentDisconnect()
+                syncActiveKey(pairStore.active())
+                toast("已解绑「$name」，其余配对设备保留")
                 refresh()
             }
             .setNegativeButton("关闭", null)
@@ -606,10 +901,6 @@ class HomeActivity : Activity() {
      * 广播不是常驻的：不开就谁也不知道这台机器在附近，符合"没配对前什么都不启动"。
      */
     private fun onBeaconClick() {
-        if (pairStore.isPaired) {
-            showPairedInfo()
-            return
-        }
         if (beaconOn) {
             stopHostChannel()
             refresh()
@@ -629,6 +920,8 @@ class HomeActivity : Activity() {
                 .show()
             return
         }
+        // 广播和授权待命共用一个 GATT server，开配对广播前先让位
+        consent.stopServing()
         openHostChannel()
     }
 
@@ -767,7 +1060,7 @@ class HomeActivity : Activity() {
                     }
 
                     override fun onPaired(peerName: String) = post {
-                        Pairing.usePairKey(pairStore.pairKey())
+                        syncActiveKey(pairStore.active())
                         pairDialog?.takeIf { it.isShowing }?.apply {
                             setMessage(pairedDoneText(peerName))
                             getButton(DialogInterface.BUTTON_POSITIVE)?.isEnabled = false
@@ -848,7 +1141,7 @@ class HomeActivity : Activity() {
             }
 
             override fun onPaired(peerName: String) = post {
-                Pairing.usePairKey(pairStore.pairKey())
+                syncActiveKey(pairStore.active())
                 d.setMessage(pairedDoneText(peerName))
                 d.getButton(DialogInterface.BUTTON_NEGATIVE)?.text = "好"
                 if (pairAgent === agent) pairAgent = null

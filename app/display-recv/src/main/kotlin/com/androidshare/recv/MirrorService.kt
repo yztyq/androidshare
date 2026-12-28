@@ -68,6 +68,9 @@ class MirrorService : Service() {
     private var listenPort = DEFAULT_PORT
     private var reqSeq = 1
 
+    /** 这次要不要摆浮窗：只建通道时不要，真有画面了再补上。 */
+    private var uiWanted = true
+
     private val main = Handler(Looper.getMainLooper())
 
     override fun onCreate() {
@@ -80,13 +83,11 @@ class MirrorService : Service() {
         when (intent?.action) {
             ACTION_START -> {
                 listenPort = intent.getIntExtra(EXTRA_PORT, DEFAULT_PORT)
+                // 只建通道（点「建立连接」）时不要摆窗口：那块浮层会盖住主页右上的按钮，
+                // 人再想点「断开连接」就点不到了。等真有画面（VIDEO_CONFIG）再自己弹出来。
+                uiWanted = intent.getBooleanExtra(EXTRA_UI, true)
                 startForegroundCompat(buildNotification("正在等手机接入…"))
-                if (!canOverlay()) {
-                    Log.w(TAG, "没有悬浮窗权限，只有链路在工作")
-                    updateNotification("缺「显示在其他应用上层」权限，画面显示不出来")
-                } else {
-                    buildPanel()
-                }
+                if (uiWanted) showUi()
                 startServer()
             }
 
@@ -215,6 +216,16 @@ class MirrorService : Service() {
     }
 
     // ------------------------------------------------------------ 主窗口
+
+    /** 把浮窗摆出来；已经摆过或没有权限就什么都不做（幂等）。 */
+    private fun showUi() {
+        if (!canOverlay()) {
+            Log.w(TAG, "没有悬浮窗权限，只有链路在工作")
+            updateNotification("缺「显示在其他应用上层」权限，画面显示不出来")
+            return
+        }
+        buildPanel()
+    }
 
     /**
      * 窗口 = 标题栏 + 画面 + 三个图标键，整体一块白色圆角壳。
@@ -627,7 +638,7 @@ class MirrorService : Service() {
 
     private val serverListener = object : CshrServer.Listener {
         override fun onClientConnected(name: String) {
-            AppState.connected = true
+            // accept 到连接不等于通道可用：还要过 HELLO 与 PSK 认证（见 onAuthenticated）
             AppState.receiving = true
             AppState.peerName = name
             TunnelBus.sender = { t, p -> server?.send(t, p) ?: false }
@@ -635,10 +646,19 @@ class MirrorService : Service() {
             server?.send(CshrFrame.RIL_REQ, ShareMsg.encodeSync(ShareMsg.Sync(id)))
             Log.i(TAG, "手机接入 $name，已发 SYNC reqId=$id")
             main.post {
-                updateNotification("已连 $name")
+                updateNotification("正在认证 $name")
                 titleLabel?.text = peerTitle()
                 // 刚连上不等于有画面，先亮着"正在连接 xxx 手机…"，等第一份 VIDEO_CONFIG 再撤
                 showWaiting(true)
+            }
+        }
+
+        override fun onAuthenticated() {
+            AppState.connected = true
+            Log.i(TAG, "会话认证通过，通道可用")
+            main.post {
+                updateNotification("通道已就绪 · 等手机推画面")
+                titleLabel?.text = peerTitle()
             }
         }
 
@@ -654,6 +674,7 @@ class MirrorService : Service() {
         override fun onClientDisconnected(reason: String) {
             AppState.connected = false
             AppState.receiving = false
+            AppState.mirroring = false
             TunnelBus.sender = null
             Log.w(TAG, "断开：$reason")
             main.post {
@@ -671,10 +692,15 @@ class MirrorService : Service() {
                     knownHeight = cfg.height
                     Log.i(TAG, "VIDEO_CONFIG ${cfg.width}x${cfg.height} @${cfg.fps}fps")
                     main.post {
+                        // 只建过通道、没摆窗口的（点的是「建立连接」而不是「投屏」），
+                        // 现在手机真开始推流了，把窗口补出来。
+                        if (uiWanted) showUi()
                         view?.config = cfg
                         fitToAspect()
                         // 有配置就说明手机开始推流了，撤掉等待层
                         showWaiting(false)
+                        // 真在收画面了，首页「投屏」卡片这时候才该点亮
+                        AppState.mirroring = true
                     }
                 }
 
@@ -808,6 +834,9 @@ class MirrorService : Service() {
         const val ACTION_STOP = "com.androidshare.mirror.STOP"
         const val EXTRA_PORT = "port"
 
+        /** 要不要立刻摆出画面小窗。只建通道时传 false，浮层别压住主页按钮。 */
+        const val EXTRA_UI = "ui"
+
         private const val DEFAULT_PORT = 7301
 
         /** 手机侧按 AOSP keycode 走 `input keyevent`，这里用的是同一套编号。 */
@@ -816,10 +845,11 @@ class MirrorService : Service() {
         private const val KEY_TASK = 187
         private const val KEY_MENU = 82
 
-        fun startIntent(ctx: Context, port: Int): Intent =
+        fun startIntent(ctx: Context, port: Int, ui: Boolean = true): Intent =
             Intent(ctx, MirrorService::class.java)
                 .setAction(ACTION_START)
                 .putExtra(EXTRA_PORT, port)
+                .putExtra(EXTRA_UI, ui)
 
         fun stopIntent(ctx: Context): Intent =
             Intent(ctx, MirrorService::class.java).setAction(ACTION_STOP)

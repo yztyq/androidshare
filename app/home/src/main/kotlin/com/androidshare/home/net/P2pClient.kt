@@ -131,10 +131,8 @@ class P2pClient : Service(), P2pLink.Listener {
     }
 
     private fun sh(cmd: String): String = runCatching {
-        val p = ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start()
-        val out = p.inputStream.bufferedReader().use(BufferedReader::readText)
-        p.waitFor()
-        out.trim()
+        // 走常驻会话，别再每次 su -c 现起一个 Magisk 的 app_process
+        RootShell.exec(cmd, 15).trim()
     }.getOrElse {
         Log.w(TAG, "shell 失败: ${it.message}")
         ""

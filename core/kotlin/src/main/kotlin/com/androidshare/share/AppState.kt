@@ -17,6 +17,15 @@ object AppState {
     /** 链路是否已连上。发送端=已连上对方；接收端=对方已连进来。 */
     @Volatile var connected = false
 
+    /**
+     * 承载网是否就绪：手机侧热点在跑、平板侧已接入那个热点。
+     *
+     * 这一层只是"网段通了"，**不等于**链路通了，更不等于开了网络共享。
+     * 以前这三件事共用 [netSharing] 一个标志，结果一连上就把"网络共享"
+     * 这张卡片点亮成"已开启"，而用户其实只想建一条通道。
+     */
+    @Volatile var apUp = false
+
     /** 对端名字，来自 HELLO。 */
     @Volatile var peerName = ""
 
@@ -46,8 +55,25 @@ object AppState {
     /** 当前通话状态描述，空闲时为空串。 */
     @Volatile var callText = ""
 
-    /** 网络共享隧道是否已建立（平板侧）。 */
+    /** 网络共享隧道是否已建立（平板侧）。只有人点了「网络共享」才会为真。 */
     @Volatile var netSharing = false
+
+    /**
+     * 通话 / 短信这两项，用户是否已经点开。
+     *
+     * 建通道只是把线接好，不等于把四个功能全打开：连上之后这几个卡片仍然是
+     * "可用未启用"，点一下才点亮。断开不清这两个开关（那是人的意愿，不是链路状态）。
+     */
+    @Volatile var callOn = false
+    @Volatile var smsOn = false
+
+    /**
+     * 平板侧是否真的在收画面。
+     *
+     * [receiving] 只表示"监听端在跑、准备接收"；连上通道之后它必然为真，不能拿它当
+     * "正在投屏"的依据，否则一连上投屏卡片就亮了。只有收到第一份视频配置才算真的有画面。
+     */
+    @Volatile var mirroring = false
 
     /** 网络共享累计字节：平板收 / 平板发。 */
     @Volatile var netDownBytes = 0L
@@ -60,6 +86,8 @@ object AppState {
         peerCaps = 0
         casting = false
         receiving = false
+        mirroring = false
         netSharing = false
+        apUp = false
     }
 }

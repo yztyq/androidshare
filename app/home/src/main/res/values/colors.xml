@@ -10,5 +10,8 @@
     <color name="tile_off">#F0F1F3</color>
     <color name="divider">#EDEEF0</color>
     <color name="dot_off">#D8DAE0</color>
+    <!-- 配对设备状态点：绿=这台已连上，红=没连 -->
+    <color name="online">#22C55E</color>
+    <color name="offline">#F04438</color>
     <color name="ic_launcher_background">#FFFFFF</color>
 </resources>

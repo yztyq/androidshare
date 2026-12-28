@@ -12,6 +12,8 @@ import android.os.IBinder
 import android.util.Log
 import com.androidshare.home.AppSettings
 import com.androidshare.net.sleepQuietly
+import com.androidshare.pair.PairStore
+import com.androidshare.share.AppState
 import java.io.BufferedReader
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -32,6 +34,9 @@ class SoftApClient : Service() {
 
     private val worker = Executors.newSingleThreadExecutor()
 
+    /** 手机端热点名/口令来自它的 pairKey，本机用同一次配对的记录算出同一个。 */
+    private val store by lazy { PairStore(this) }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForeground(NOTIF_ID, buildNotification("正在接入热点"))
         val s = AppSettings(this)
@@ -39,13 +44,27 @@ class SoftApClient : Service() {
         worker.execute {
             // 同样常驻看护：热点侧会被系统按空闲策略关掉再重开，平板这边得跟着重连。
             while (!Thread.currentThread().isInterrupted) {
+                // 链路已经通了就退场：这时候热点一定是好的（TCP 通得过），继续每两分钟
+                // 醒一次只是白占一个前台服务和一条线程。真断了由首页兜底再把这个服务拉起来。
+                if (AppState.connected) {
+                    Log.i(TAG, "通道已通，热点看护退场")
+                    AppState.apUp = false
+                    stopSelf()
+                    return@execute
+                }
+                // Wi-Fi 关着的时候 connect-network 一定失败，界面就永远"等待对方连接"。
+                // 实测平板被关过 Wi-Fi（Wifi is disabled），点建立连接毫无反应，只能手动去设置里开。
+                if (!wifiEnabled()) enableWifi()
                 if (!isConnected()) {
-                    val out = sh("cmd wifi connect-network ${AppSettings.AP_SSID} wpa2 ${s.apPassphrase}")
-                    Log.i(TAG, "connect-network -> $out")
+                    val out = sh("cmd wifi connect-network ${ApIdentity.ssid(store)} wpa2 ${ApIdentity.passphrase(store, s.apPassphrase)}")
+                    Log.i(TAG, "connect-network ${ApIdentity.ssid(store)} -> $out")
                 }
                 val ip = currentIp()
+                // 每条 `cmd wifi status` 都要 system_server 应答，peak 时段就是给整机添堵。
+                // 已经接上了就没什么可看的，把看护间隔放到两分钟；没接上才按 15 秒试。
+                val wait = if (ip != null) CONNECTED_MS else RETRY_MS
                 notify(if (ip != null) "已接入热点 · $ip" else "正在接入热点")
-                if (!sleepQuietly(WATCHDOG_MS)) return@execute
+                if (!sleepQuietly(wait)) return@execute
             }
         }
         return START_STICKY
@@ -54,8 +73,8 @@ class SoftApClient : Service() {
     private fun suggest(s: AppSettings) {
         val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
         val suggestion = WifiNetworkSuggestion.Builder()
-            .setSsid(AppSettings.AP_SSID)
-            .setWpa2Passphrase(s.apPassphrase)
+            .setSsid(ApIdentity.ssid(store))
+            .setWpa2Passphrase(ApIdentity.passphrase(store, s.apPassphrase))
             .setIsAppInteractionRequired(false)
             .build()
         // 同名建议重复添加会失败，先按完全相同的字段移除一次
@@ -65,29 +84,81 @@ class SoftApClient : Service() {
         Log.i(TAG, "addNetworkSuggestions -> $status（0 = 成功）")
     }
 
-    private fun isConnected(): Boolean =
-        sh("cmd wifi status").contains("connected to \"${AppSettings.AP_SSID}\"")
-
-    private fun currentIp(): String? =
-        Regex("""inet\s+(\d+\.\d+\.\d+\.\d+)/""")
-            .find(sh("ip -4 -o addr show wlan0"))
-            ?.groupValues?.get(1)
-
-    /** 跑一条 root 命令，带 20 秒超时，理由同手机侧：别让 su 把看护线程挂死。 */
-    private fun sh(cmd: String): String = runCatching {
-        val p = ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start()
-        if (!p.waitFor(SHELL_TIMEOUT_SEC, TimeUnit.SECONDS)) {
-            p.destroyForcibly()
-            Log.w(TAG, "shell 超时: $cmd")
+    /**
+     * 三个状态判断全部走系统 API，不碰 root。
+     *
+     * 以前这里每条都 `cmd wifi status`，等于每轮看护给 Magisk 递两次 su。
+     * 这些信息普通权限就能读：Wi-Fi 开关看 WifiManager，连没连上看 connectionInfo 的
+     * SSID，本机地址遍历一遍网卡。root 只在真的要 `connect-network` 时用一次。
+     */
+    private fun isConnected(): Boolean {
+        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        val raw = wm?.connectionInfo?.ssid ?: ""
+        val ssid = raw.trim('"')
+        // 读得到 SSID 就以 SSID 为准（热点名每对设备不同，按当前活动设备算）
+        if (ssid.isNotBlank() && !ssid.contains("unknown", ignoreCase = true)) {
+            return ssid == ApIdentity.ssid(store)
         }
-        val out = p.inputStream.bufferedReader().use(BufferedReader::readText)
-        out.trim()
-    }.getOrElse {
-        Log.w(TAG, "shell 失败: ${it.message}")
-        ""
+        // 读不到（Android 13 起读 SSID 要位置权限，可能被系统挡掉）：只信链路状态。
+        // 链路通了就说明热点是好的，不用再去连一次；没通才值得试。
+        // 这里刻意不看网段：软 AP 的网段是会变的（实测同一台机器从 172.16.242.x
+        // 换到过 10.108.235.x），把网段前缀写死迟早误判。
+        return AppState.connected
     }
 
+    private fun wifiEnabled(): Boolean {
+        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        return wm?.isWifiEnabled == true
+    }
+
+    private fun enableWifi() {
+        // setWifiEnabled 在普通 App 上受限制（Android 10+），root 下用 shell 命令才靠得住。
+        // 只在 Wi-Fi 确实关着时才走这一次，不是每轮都跑。
+        val a = sh("cmd wifi set-wifi-enabled enabled")
+        Log.i(TAG, "打开 Wi-Fi -> $a")
+        if (!wifiEnabled()) {
+            runCatching {
+                (applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)
+                    ?.isWifiEnabled = true
+            }
+        }
+        sleepQuietly(1500)
+    }
+
+    /** 本机 wlan 上的 IPv4；免 root，遍历网卡即可。 */
+    private fun currentIp(): String? = try {
+        var found: String? = null
+        for (n in java.net.NetworkInterface.getNetworkInterfaces()) {
+            val name = n.name ?: continue
+            if (!n.isUp || n.isLoopback || !name.startsWith("wlan")) continue
+            for (a in n.inetAddresses) {
+                if (a is java.net.Inet4Address && !a.isLoopbackAddress) {
+                    found = a.hostAddress
+                    break
+                }
+            }
+            if (found != null) break
+        }
+        found
+    } catch (_: Throwable) {
+        null
+    }
+
+    /**
+     * 走 [RootShell] 常驻会话。
+     *
+     * 这条尤其要紧：Magisk 的 `su` 每被调一次就 fork 一个
+     * `content call ... magisk.provider` 的 app_process（吃满一个核），
+     * 而这个服务是每轮看护都要跑两三条命令的常驻循环。
+     */
+    private fun sh(cmd: String): String = RootShell.exec(cmd, SHELL_TIMEOUT_SEC).trim()
+
+    private var lastNotif = ""
+
     private fun notify(text: String) {
+        // 内容没变就别再 notify：每刷一次都要走通知栏重绘，白占主线程。
+        if (text == lastNotif) return
+        lastNotif = text
         val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
         nm.notify(NOTIF_ID, buildNotification(text))
     }
@@ -119,8 +190,11 @@ class SoftApClient : Service() {
         private const val CHANNEL = "androidshare_softap_client"
         private const val NOTIF_ID = 7306
 
-        /** 与手机侧同频：热点会被系统关掉再重开，这里跟着重连。 */
-        private const val WATCHDOG_MS = 30_000L
+        /** 没接上时的重试间隔。 */
+        private const val RETRY_MS = 15_000L
+
+        /** 已经接上之后的看护间隔：热点掉了也会在 2 分钟内发现，不必每半分钟去问系统一遍。 */
+        private const val CONNECTED_MS = 120_000L
 
         /** 单条 root 命令上限，防止 su 卡住把看护线程挂死。 */
         private const val SHELL_TIMEOUT_SEC = 20L

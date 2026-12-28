@@ -48,6 +48,20 @@ class AppSettings(ctx: Context) {
         set(v) = sp.edit().putString(KEY_AP_PWD, v.trim()).apply()
 
     /**
+     * 上次成功开起来的热点名。
+     *
+     * 热点名现在由配对的 pairKey 派生，换了活动设备就会变。这里记一份是为了让
+     * 看护循环分得清"当前跑着的热点就是我要的那个"还是"还是上一台设备的老热点"：
+     * 前者照常认领，后者必须先关掉重开，否则平板永远连不上（它按新名字去找）。
+     *
+     * 存进 SharedPreferences 而不是只放内存，是为了进程被系统杀掉重启后仍然知道
+     * 现在跑的是哪个名字，不会因为内存变量丢了就白重启一次热点、把已连的客户端踢掉。
+     */
+    var apSsidInUse: String
+        get() = sp.getString(KEY_AP_SSID_IN_USE, "") ?: ""
+        set(v) = sp.edit().putString(KEY_AP_SSID_IN_USE, v).apply()
+
+    /**
      * 谁当"手机端"（出 SIM、当网关、采集屏幕）：能读 SIM 的那台。
      *
      * 不按谁点了卡片、也不按设置里手选的 role —— 共享方向固定是**手机 → 平板**，
@@ -86,6 +100,7 @@ class AppSettings(ctx: Context) {
         private const val KEY_PORT = "port"
         private const val KEY_CLIENT_MAC = "clientMac"
         private const val KEY_AP_PWD = "apPassphrase"
+        private const val KEY_AP_SSID_IN_USE = "apSsidInUse"
         private const val KEY_WANT_CHANNEL = "wantChannel"
     }
 }

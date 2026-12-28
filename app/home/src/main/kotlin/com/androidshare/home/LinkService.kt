@@ -13,6 +13,7 @@ import android.os.IBinder
 import android.util.Log
 import com.androidshare.auth.Pairing
 import com.androidshare.capture.PhoneTelephony
+import com.androidshare.home.net.RootShell
 import com.androidshare.net.NetTunnel
 import com.androidshare.share.AppState
 import com.androidshare.transport.CshrFrame
@@ -36,6 +37,9 @@ class LinkService : Service() {
 
     /** 当前链路的目标地址，用来忽略"地址没变"的重连广播。 */
     private var currentHost: String = ""
+
+    /** 等对端地址的后台线程（热点刚起、ARP 还没学到时用）。 */
+    private var waitThread: Thread? = null
 
     /** 平板那边开了网络共享又没连上时，会把地址告诉这里重试，省得再点一次课程界面。 */
     private val rebootRev = object : BroadcastReceiver() {
@@ -66,13 +70,21 @@ class LinkService : Service() {
             ACTION_START -> {
                 val host = intent.getStringExtra(EXTRA_HOST).orEmpty()
                 val port = intent.getIntExtra(EXTRA_PORT, AppSettings.DEFAULT_PORT)
-                if (host.isBlank() || port <= 0) {
-                    Log.e(TAG, "目标地址无效：$host:$port")
+                if (port <= 0) {
+                    Log.e(TAG, "目标端口无效：$port")
                     stopSelf()
                     return START_NOT_STICKY
                 }
-                startForegroundCompat(buildNotification("正在连 $host:$port"))
-                if (link == null) startLink(host, port)
+                // 地址为空不是错误：热点刚起、ARP 还没学到时就是这样。
+                // 以前这里直接 stopSelf，界面就一直"未连接"，用户只能反复点——真正的
+                // 问题在下面那行：站住等服务自己把地址等出来。
+                userStopping = false
+                startForegroundCompat(
+                    buildNotification(if (host.isBlank()) "正在等待对端地址" else "正在连 $host:$port")
+                )
+                if (link == null) {
+                    if (host.isNotBlank()) startLink(host, port) else waitForHost(port)
+                }
             }
 
             ACTION_STOP -> {
@@ -85,8 +97,73 @@ class LinkService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun startLink(host: String, port: Int) {
-        currentHost = host
+    /**
+     * 地址还没学到：站住等它。
+     *
+     * 手机侧是先开热点、再由对端接进来，那时 ARP 表里才有地址；平板侧是先连上热点、
+     * 才知道网关在哪。两种情况都可能出现"点了建立连接但地址还是空的"，直接判失败
+     * 就会表现成点了没反应。
+     */
+    private fun waitForHost(port: Int) {
+        if (waitThread?.isAlive == true) return
+        val s = AppSettings(this)
+        waitThread = Thread({
+            var waited = 0
+            // 永不放弃：热点刚起、对端隔几分钟才连进来都很正常。原来的 3 分钟上限一到就
+            // 退出，而前台服务还挂着——界面于是永远停在"等待对方连接"，点哪都没反应，
+            // 只能杀进程重来。这里改成前 3 分钟每秒找，之后每 60 秒找一次，一直等下去。
+            while (!Thread.currentThread().isInterrupted) {
+                if (link != null) return@Thread
+                val h = AppState.peerIp.ifBlank { s.host }.ifBlank { discoverPeerIp() }
+                if (h.isNotBlank()) {
+                    Log.i(TAG, "等到对端地址 → $h，开始连接")
+                    startLink(h, port)
+                    return@Thread
+                }
+                val stepMs = if (waited < 180) 1000L else 60_000L
+                try {
+                    Thread.sleep(stepMs)
+                } catch (_: InterruptedException) {
+                    return@Thread
+                }
+                if (waited < 180) waited++
+            }
+        }, "as-wait-host").apply { isDaemon = true; start() }
+    }
+
+    /**
+     * 自己从 ARP 表里找对端。
+     *
+     * 正常路径是 [SoftApHostService] 每轮看护时学 ARP 写 [AppState.peerIp]，但那个服务
+     * 可能压根没被拉起（后台限制、进程重启后热点已在跑而被自己停掉），链路服务就永远
+     * 等不到地址。热点接口上的邻居表是现成的事实来源，直接读一遍就够，不必依赖别的服务。
+     */
+    private fun discoverPeerIp(): String {
+        val defIface = Regex("""dev\s+(\S+)""")
+            .find(sh("ip route get 8.8.8.8"))?.groupValues?.get(1)
+        val out = sh("ip neigh show")
+        return Regex("""^(\d+\.\d+\.\d+\.\d+)\s+dev\s+(\S+)\s+.*(REACHABLE|STALE|DELAY)""",
+            RegexOption.MULTILINE)
+            .findAll(out)
+            .map { it.groupValues[1] to it.groupValues[2] }
+            .filter { (_, dev) ->
+                (dev.startsWith("wlan") || dev.startsWith("ap")) && dev != defIface
+            }
+            .map { it.first }
+            .firstOrNull()
+            ?.also { Log.i(TAG, "从 ARP 表发现对端 $it") }
+            ?: ""
+    }
+
+    /** 走 [RootShell] 常驻会话：这里只是在等地址时读一次 ARP，别为它现起一个 Magisk app_process。 */
+    private fun sh(cmd: String): String = try {
+        RootShell.exec(cmd, 10).trim()
+    } catch (t: Throwable) {
+        Log.w(TAG, "sh 失败：$cmd", t)
+        ""
+    }
+
+    private fun startLink(host: String, port: Int) {        currentHost = host
         link = CshrLink(
             host = host,
             port = port,
@@ -113,11 +190,15 @@ class LinkService : Service() {
         Log.i(TAG, "链路启动 → $host:$port（不采集屏幕）")
     }
 
+    /** 用户主动停止（点「断开连接」/ 服务销毁）时置位：只有此时才不自动重连。 */
+    @Volatile
+    private var userStopping = false
+
     private val linkListener = object : CshrLink.Listener {
         override fun onConnected() {
-            Log.i(TAG, "链路已连上")
-            AppState.connected = true
-            updateNotification("已连上对方 · 通话 / 短信 / 网络共享可用")
+            // 这里只是 TCP 通了，还不算"通道通了"：HELLO 与 PSK 认证随后才到。
+            Log.i(TAG, "TCP 已连上，等待会话认证")
+            updateNotification("已建立 TCP，正在认证…")
         }
 
         override fun onPeerHello(name: String, caps: Int) {
@@ -125,10 +206,34 @@ class LinkService : Service() {
             AppState.peerCaps = caps
         }
 
+        /**
+         * 会话认证通过 = 真正的"通"。
+         *
+         * 判定顺序：TCP 建连 → HELLO 交换（拿到对方名字与能力位）→ PSK 认证通过。
+         * 只有走到这一步才把 connected 置真，界面才点亮那一行；只看 TCP 会早亮一步：
+         * 端口通但密钥不对时，界面会先显示"已连接"，一两秒后又跳回未连接。
+         */
+        override fun onAuthenticated() {
+            Log.i(TAG, "会话认证通过，通道可用")
+            AppState.connected = true
+            updateNotification("通道已就绪 · 通话 / 短信 / 网络共享可用")
+        }
+
         override fun onDisconnected(reason: String) {
             Log.w(TAG, "链路断开：$reason")
             AppState.connected = false
             updateNotification("链路断开：$reason")
+            // 自己恢复：热点抖动、对端重启都会走到这里。用户没喊停就收掉旧链路、
+            // 回到"等地址"状态自己重连，免得界面一直停在未连接等人来点。
+            if (!userStopping) {
+                val old = link
+                link = null
+                try {
+                    old?.stop()
+                } catch (_: Throwable) {
+                }
+                waitForHost(AppSettings(this@LinkService).port)
+            }
         }
 
         override fun onFrame(frame: CshrFrame.Frame) {
@@ -153,7 +258,10 @@ class LinkService : Service() {
     }
 
     private fun stopAll(reason: String) {
+        userStopping = true
         Log.i(TAG, "停止链路：$reason")
+        waitThread?.interrupt()
+        waitThread = null
         AppState.clearLink()
         telephony?.stop()
         telephony = null

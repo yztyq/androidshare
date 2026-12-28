@@ -10,5 +10,8 @@
     <color name="tile_off">#24262A</color>
     <color name="divider">#26282C</color>
     <color name="dot_off">#3A3D42</color>
+    <!-- 配对设备状态点：暗底上把绿提亮一点，红色保持识别度 -->
+    <color name="online">#34D07A</color>
+    <color name="offline">#FF6B5F</color>
     <color name="ic_launcher_background">#121417</color>
 </resources>
