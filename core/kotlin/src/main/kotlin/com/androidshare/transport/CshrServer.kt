@@ -1,6 +1,7 @@
 package com.androidshare.transport
 
 import android.util.Log
+import com.androidshare.auth.Auth
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.atomic.AtomicBoolean
@@ -14,6 +15,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  *
  * 一次只服务一台发送端。新连接进来时把旧的换掉：手机重连通常意味着旧的已经
  * 半死（Wi-Fi 换了、进程重启），等它自己超时反而更慢。
+ *
+ * [psk] 非空时启用会话认证，本端角色固定为服务端。
  */
 class CshrServer(
     private val port: Int,
@@ -21,6 +24,7 @@ class CshrServer(
     private val caps: Int = 0,
     private val listener: Listener,
     private val queueDepth: Int = 64,
+    private val psk: ByteArray? = null,
 ) {
 
     interface Listener {
@@ -33,6 +37,9 @@ class CshrServer(
          * 连接一建立就要立刻回 SYNC，那时还不知道对方叫什么、支持什么。
          */
         fun onPeerHello(name: String, caps: Int) {}
+
+        /** 会话认证通过（或双方都未启用认证）。 */
+        fun onAuthenticated() {}
     }
 
     private val running = AtomicBoolean(false)
@@ -96,7 +103,15 @@ class CshrServer(
             // 新连接替换旧的
             conn?.close("被新连接替换")
 
-            val c = CshrConn(s, deviceName, caps, connListener, queueDepth)
+            val c = CshrConn(
+                socket = s,
+                deviceName = deviceName,
+                caps = caps,
+                listener = connListener,
+                queueDepth = queueDepth,
+                role = Auth.ROLE_SERVER,
+                psk = psk,
+            )
             conn = c
             peerName = ""
             try {
@@ -134,6 +149,14 @@ class CshrServer(
                 listener.onPeerHello(name, caps)
             } catch (e: Exception) {
                 Log.w(TAG, "onPeerHello 回调异常：$e")
+            }
+        }
+
+        override fun onAuthenticated() {
+            try {
+                listener.onAuthenticated()
+            } catch (e: Exception) {
+                Log.w(TAG, "onAuthenticated 回调异常：$e")
             }
         }
 

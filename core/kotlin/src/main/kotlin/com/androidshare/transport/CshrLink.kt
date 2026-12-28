@@ -1,6 +1,7 @@
 package com.androidshare.transport
 
 import android.util.Log
+import com.androidshare.auth.Auth
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.atomic.AtomicBoolean
@@ -22,6 +23,7 @@ class CshrLink(
     private val caps: Int = 0,
     private val listener: Listener,
     private val sendQueueDepth: Int = 64,
+    private val psk: ByteArray? = null,
 ) {
 
     interface Listener {
@@ -31,6 +33,9 @@ class CshrLink(
 
         /** 对端 HELLO 解析出来之后回调，此时才知道它叫什么、支持什么。 */
         fun onPeerHello(name: String, caps: Int) {}
+
+        /** 会话认证通过（或双方都未启用认证）。 */
+        fun onAuthenticated() {}
     }
 
     /** 累计统计：跨多次重连累加，关了连接也不清零。 */
@@ -64,6 +69,14 @@ class CshrLink(
                 listener.onPeerHello(name, caps)
             } catch (e: Exception) {
                 Log.w(TAG, "onPeerHello 回调异常：$e")
+            }
+        }
+
+        override fun onAuthenticated() {
+            try {
+                listener.onAuthenticated()
+            } catch (e: Exception) {
+                Log.w(TAG, "onAuthenticated 回调异常：$e")
             }
         }
 
@@ -103,7 +116,15 @@ class CshrLink(
                 s.keepAlive = true
                 s.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
 
-                val newConn = CshrConn(s, deviceName, caps, connListener, sendQueueDepth)
+                val newConn = CshrConn(
+                    socket = s,
+                    deviceName = deviceName,
+                    caps = caps,
+                    listener = connListener,
+                    queueDepth = sendQueueDepth,
+                    role = Auth.ROLE_CLIENT,
+                    psk = psk,
+                )
                 c = newConn
                 conn = newConn
                 newConn.start()

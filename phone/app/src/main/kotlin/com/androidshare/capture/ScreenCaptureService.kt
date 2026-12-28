@@ -21,6 +21,7 @@ import android.util.DisplayMetrics
 import android.util.Log
 import android.view.WindowManager
 import androidx.core.app.NotificationCompat
+import com.androidshare.auth.Pairing
 import com.androidshare.video.Cshr
 import com.androidshare.video.VideoConfig
 import com.androidshare.video.VideoDecoder
@@ -123,6 +124,7 @@ class ScreenCaptureService : Service() {
             // 声明能提供短信与语音，平板据此决定四宫格里哪几个可用
             caps = CshrFrame.CAP_SMS or CshrFrame.CAP_VOICE,
             listener = linkListener,
+            psk = Pairing.psk(),
         ).also { it.start() }
 
         // 2. 编码器 + 输入 surface

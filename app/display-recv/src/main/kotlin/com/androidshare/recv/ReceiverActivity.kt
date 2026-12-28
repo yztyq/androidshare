@@ -7,6 +7,7 @@ import android.os.Looper
 import android.util.Log
 import android.widget.FrameLayout
 import android.widget.TextView
+import com.androidshare.auth.Pairing
 import com.androidshare.net.TunnelBus
 import com.androidshare.share.AppState
 import com.androidshare.share.ShareMsg
@@ -101,6 +102,8 @@ class ReceiverActivity : Activity() {
                     // 留 0 会让手机侧四宫格一直显示"对方未声明语音能力"，明明已经连上了。
                     caps = CshrFrame.CAP_SMS or CshrFrame.CAP_VOICE,
                     listener = serverListener,
+                    // 会话认证：与手机侧用同一口令派生，双方能对上才算自己人
+                    psk = Pairing.psk(),
                 )
                 server = srv
                 srv.start()

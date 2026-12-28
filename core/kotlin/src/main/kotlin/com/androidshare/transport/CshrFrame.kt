@@ -22,6 +22,16 @@ object CshrFrame {
     const val HEADER_SIZE = 16
     const val MAX_PAYLOAD = 1 shl 20     // 1 MiB
 
+    // ---- 帧标志位
+
+    /**
+     * 载荷尾部带 16 字节 HMAC 完整性标签。
+     *
+     * 只在会话认证完成后由发送方置位。接收方见位校验、去尾；
+     * 认证已强制之后再来不带本位的帧，视为降级攻击，直接断开。
+     */
+    const val FLAG_MAC = 1 shl 0
+
     // ---- 消息类型（§2）
     const val HELLO = 0x01
     const val HELLO_ACK = 0x02
