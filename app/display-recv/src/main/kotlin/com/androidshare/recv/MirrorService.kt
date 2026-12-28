@@ -23,6 +23,7 @@ import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.TextView
 import com.androidshare.auth.Pairing
 import com.androidshare.net.TunnelBus
@@ -52,6 +53,10 @@ class MirrorService : Service() {
     private var view: TextureShareView? = null
     private var titleLabel: TextView? = null
     private var panelParams: WindowManager.LayoutParams? = null
+
+    /** 画面没出来时盖在画面区的"正在连接 xxx 手机"+转圈。 */
+    private var waitingView: View? = null
+    private var waitingText: TextView? = null
 
     /** 收起来的悬浮球，空表示没在收着。 */
     private var bubble: FrameLayout? = null
@@ -113,6 +118,102 @@ class MirrorService : Service() {
 
     private val knobIconColor: Int get() = if (night) 0xFFE9EAEC.toInt() else 0xFF3A3D42.toInt()
 
+    /** 画面还没出时的底色：白天近白，夜里近黑，别留一块死黑。 */
+    private val emptyColor: Int get() = if (night) 0xFF202124.toInt() else 0xFFF4F5F7.toInt()
+
+    private val emptyTextColor: Int get() = if (night) 0xFF9AA0A8.toInt() else 0xFF8B9099.toInt()
+
+    /** 标题栏显示被连接的手机型号，取不到就写"安卓互联"。 */
+    private fun peerTitle(): String {
+        val n = AppState.peerName
+            .substringAfter("· ")
+            .ifBlank { AppState.peerName }
+            .trim()
+        return n.ifBlank { "安卓互联" }
+    }
+
+    /** 窗口里几块的尺寸，一次算清楚给 buildPanel 和 fitToAspect 共用。 */
+    private class PanelDims(
+        val bodyW: Int,
+        val bodyH: Int,
+        val titleH: Int,
+        val keyH: Int,
+        val pad: Int,
+    ) {
+        val winW: Int get() = bodyW + pad * 2
+        val winH: Int get() = titleH + bodyH + keyH
+    }
+
+    /**
+     * 画面按手机真实分辨率摆：
+     * 竖着的长边（高度）如果比平板放得下的高度小，就按手机像素 1:1 显示；
+     * 放不下就缩到上限，宽度跟着同比例缩，绝不拉伸。
+     */
+    private fun panelDims(srcW: Int, srcH: Int): PanelDims {
+        val d = resources.displayMetrics.density
+        val pad = (2 * d).toInt()
+        val titleH = (30 * d).toInt()
+        val keyH = (38 * d).toInt()
+        val (uw, uh) = usableSize()
+        // 再留 6dp 余量：系统栏高度是估的，贴到像素边上的话底边按键会被裁掉
+        val maxBodyH = (uh - titleH - keyH - (6 * d).toInt()).coerceAtLeast((240 * d).toInt())
+        val maxBodyW = (uw - pad * 2).coerceAtLeast((120 * d).toInt())
+
+        var bodyH = minOf(srcH, maxBodyH)
+        var bodyW = (bodyH.toFloat() * srcW / srcH).toInt()
+        if (bodyW > maxBodyW) {
+            bodyW = maxBodyW
+            bodyH = (bodyW.toFloat() * srcH / srcW).toInt()
+        }
+        return PanelDims(
+            bodyW = bodyW.coerceAtLeast((120 * d).toInt()),
+            bodyH = bodyH.coerceAtLeast((200 * d).toInt()),
+            titleH = titleH,
+            keyH = keyH,
+            pad = pad,
+        )
+    }
+
+    /** 画面区里那层"正在连接 xxx 手机"+转圈。 */
+    private fun buildWaitingView(): View {
+        val d = resources.displayMetrics.density
+        val wrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(emptyColor)
+        }
+        val spinner = ProgressBar(this).apply {
+            isIndeterminate = true
+            layoutParams = LinearLayout.LayoutParams((26 * d).toInt(), (26 * d).toInt())
+            indeterminateTintList = android.content.res.ColorStateList.valueOf(emptyTextColor)
+        }
+        val label = TextView(this).apply {
+            text = waitingHint()
+            textSize = 13f
+            setTextColor(emptyTextColor)
+            gravity = Gravity.CENTER
+            maxLines = 2
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = (10 * d).toInt() }
+        }
+        wrap.addView(spinner)
+        wrap.addView(label)
+        waitingText = label
+        return wrap
+    }
+
+    private fun waitingHint(): String =
+        if (AppState.connected) "正在连接 ${peerTitle()} 手机…" else "正在等待手机接入…"
+
+    /** 有画面了就把等待层摘掉，断了再盖上。 */
+    private fun showWaiting(show: Boolean) {
+        val w = waitingView ?: return
+        if (show) waitingText?.text = waitingHint()
+        w.visibility = if (show) View.VISIBLE else View.GONE
+    }
+
     // ------------------------------------------------------------ 主窗口
 
     /**
@@ -124,16 +225,15 @@ class MirrorService : Service() {
     private fun buildPanel() {
         if (root != null) return
         val density = resources.displayMetrics.density
-        val metrics = resources.displayMetrics
 
         val srcW = if (knownWidth > 0) knownWidth else 1080
         val srcH = if (knownHeight > 0) knownHeight else 2400
-        val bodyH = (metrics.heightPixels * BODY_RATIO).toInt()
-        val bodyW = (bodyH.toFloat() * srcW / srcH).toInt().coerceAtLeast((150 * density).toInt())
-
-        val titleH = (40 * density).toInt()
-        val keyH = (50 * density).toInt()
-        val pad = (2 * density).toInt()
+        val dims = panelDims(srcW, srcH)
+        val bodyW = dims.bodyW
+        val bodyH = dims.bodyH
+        val titleH = dims.titleH
+        val keyH = dims.keyH
+        val pad = dims.pad
         val radius = (22 * density).toInt()
 
         val shell = LinearLayout(this).apply {
@@ -164,7 +264,7 @@ class MirrorService : Service() {
             },
         )
         titleLabel = TextView(this).apply {
-            text = AppState.peerName.ifBlank { "安卓互联" }
+            text = peerTitle()
             textSize = 15f
             setTextColor(titleColor)
             paint.isFakeBoldText = true
@@ -188,8 +288,9 @@ class MirrorService : Service() {
                 leftMargin = pad
                 rightMargin = pad
             }
-            // 底色放在容器上：TextureView 不允许有 background drawable，设了会直接抛异常
-            setBackgroundColor(Color.BLACK)
+            // 底色放在容器上：TextureView 不允许有 background drawable，设了会直接抛异常。
+            // 没出画面时用近白（夜间近黑），看着像"空屏"而不是一块黑。
+            setBackgroundColor(emptyColor)
         }
         val v = TextureShareView(this).apply { keepScreenOn = true }
         v.onKeyframeReq = { req ->
@@ -207,11 +308,22 @@ class MirrorService : Service() {
                 FrameLayout.LayoutParams.MATCH_PARENT,
             ),
         )
+        // 画面还没出来时盖一层"正在连接 xxx 手机" + 转圈
+        val waiting = buildWaitingView()
+        box.addView(
+            waiting,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        waitingView = waiting
         shell.addView(box)
 
         // ---- 三个图标键：无底无框，只有图标
         val keys = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, keyH)
         }
         keys.addView(iconKey(R.drawable.ic_as_menu, "菜单") { sendKey(KEY_MENU) })
@@ -237,8 +349,9 @@ class MirrorService : Service() {
             y = panelParams?.y
                 ?: (72 * density).toInt().coerceAtMost((uh - winH).coerceAtLeast(0))
         }
-        // 整条标题栏拿来拖；两个圆钮自己会吃掉点击，空白处才拖
+        // 整条标题栏和底部按键条都能拖；圆钮和三个键自己吃点击，空白处才拖
         dragBy(titleBar, lp, shell)
+        dragBy(keys, lp, shell)
 
         runCatching { wm.addView(shell, lp) }
             .onFailure {
@@ -266,15 +379,22 @@ class MirrorService : Service() {
             WindowManager.LayoutParams.TYPE_PHONE
         }
 
-    /** 悬浮窗可用的窗口尺寸（扣掉状态栏与导航条）；窗口坐标就是相对这块区域的。 */
-    private fun usableSize(): Pair<Int, Int> =
-        if (Build.VERSION.SDK_INT >= 30) {
-            val b = wm.currentWindowMetrics.bounds
-            b.width() to b.height()
-        } else {
-            val m = resources.displayMetrics
-            m.widthPixels to m.heightPixels
-        }
+    /**
+     * 悬浮窗可用的窗口尺寸；窗口坐标原点是状态栏下方那块内容区，所以要把系统栏减掉。
+     * 用 currentWindowMetrics 拿不到 insets（服务没有 window），就按系统栏高度硬减。
+     */
+    private fun usableSize(): Pair<Int, Int> {
+        val m = resources.displayMetrics
+        val statusH = sysDimen("status_bar_height")
+        val navH = sysDimen("navigation_bar_height")
+        val h = (m.heightPixels - statusH - navH).coerceAtLeast(m.heightPixels / 2)
+        return m.widthPixels to h
+    }
+
+    private fun sysDimen(name: String): Int {
+        val id = resources.getIdentifier(name, "dimen", "android")
+        return if (id > 0) resources.getDimensionPixelSize(id) else 0
+    }
 
     /** 标题栏上那个浅灰圆底 + 一个图标的小钮。 */
     private fun roundKnob(iconRes: Int, desc: String, onClick: () -> Unit): ImageView =
@@ -292,16 +412,23 @@ class MirrorService : Service() {
             setOnClickListener { onClick() }
         }
 
-    /** 底部虚拟键：撑满三等分，只有图标，按下时给一点反馈。 */
+    /**
+     * 底部虚拟键：每个只占 56dp 宽并居中排布，键与键之间留空，
+     * 空出来的地方按住就能拖窗口（否则整条都被键吃掉，底边拖不动）。
+     */
     private fun iconKey(iconRes: Int, desc: String, onClick: () -> Unit): ImageView =
         ImageView(this).apply {
             setImageResource(iconRes)
             setColorFilter(keyColor)
             contentDescription = desc
             scaleType = ImageView.ScaleType.CENTER
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
             val d = resources.displayMetrics.density
-            setPadding(0, (10 * d).toInt(), 0, (10 * d).toInt())
+            layoutParams = LinearLayout.LayoutParams((56 * d).toInt(), LinearLayout.LayoutParams.MATCH_PARENT)
+                .apply {
+                    leftMargin = (10 * d).toInt()
+                    rightMargin = (10 * d).toInt()
+                }
+            setPadding(0, (8 * d).toInt(), 0, (8 * d).toInt())
             setOnClickListener { onClick() }
         }
 
@@ -343,27 +470,28 @@ class MirrorService : Service() {
         Log.i(TAG, "虚拟按键 $code 发送${if (ok) "成功" else "失败"}")
     }
 
-    /** 拿到 VIDEO_CONFIG 之后，按真实画面比例把窗口重算一次。 */
+    /** 拿到 VIDEO_CONFIG 之后，按手机真实分辨率把窗口重算一次。 */
     private fun fitToAspect() {
         if (knownWidth <= 0 || knownHeight <= 0) return
         val shell = root ?: return
         val box = surfaceBox ?: return
         val lp = shell.layoutParams as? WindowManager.LayoutParams ?: return
 
-        val density = resources.displayMetrics.density
-        val metrics = resources.displayMetrics
-        val bodyH = (metrics.heightPixels * BODY_RATIO).toInt()
-        val bodyW = (bodyH.toFloat() * knownWidth / knownHeight).toInt().coerceAtLeast((150 * density).toInt())
-        val pad = (2 * density).toInt()
+        val dims = panelDims(knownWidth, knownHeight)
+        lp.width = dims.winW
+        lp.height = dims.winH
 
-        lp.width = bodyW + pad * 2
-        lp.height = (44 * density).toInt() + bodyH + (46 * density).toInt()
+        // 重算后原来贴右边/贴底的坐标可能越界，拉回可用区
+        val (uw, uh) = usableSize()
+        lp.x = lp.x.coerceIn(-(lp.width / 4), (uw - lp.width).coerceAtLeast(0))
+        lp.y = lp.y.coerceIn(0, (uh - lp.height).coerceAtLeast(0))
+
         runCatching { wm.updateViewLayout(shell, lp) }
-        box.layoutParams = LinearLayout.LayoutParams(bodyW, bodyH).apply {
-            leftMargin = pad
-            rightMargin = pad
+        box.layoutParams = LinearLayout.LayoutParams(dims.bodyW, dims.bodyH).apply {
+            leftMargin = dims.pad
+            rightMargin = dims.pad
         }
-        Log.i(TAG, "窗口按画面重算 ${lp.width}x${lp.height}")
+        Log.i(TAG, "窗口按画面重算 ${lp.width}x${lp.height}（手机 ${knownWidth}x$knownHeight）")
     }
 
     // ------------------------------------------------------------ 收进悬浮球
@@ -504,14 +632,19 @@ class MirrorService : Service() {
             Log.i(TAG, "手机接入 $name，已发 SYNC reqId=$id")
             main.post {
                 updateNotification("已连 $name")
-                titleLabel?.text = name
+                titleLabel?.text = peerTitle()
+                // 刚连上不等于有画面，先亮着"正在连接 xxx 手机…"，等第一份 VIDEO_CONFIG 再撤
+                showWaiting(true)
             }
         }
 
         override fun onPeerHello(name: String, caps: Int) {
             AppState.peerName = name
             AppState.peerCaps = caps
-            main.post { titleLabel?.text = name.ifBlank { "安卓互联" } }
+            main.post {
+                titleLabel?.text = peerTitle()
+                if (waitingView?.visibility == View.VISIBLE) waitingText?.text = waitingHint()
+            }
         }
 
         override fun onClientDisconnected(reason: String) {
@@ -519,8 +652,11 @@ class MirrorService : Service() {
             AppState.receiving = false
             TunnelBus.sender = null
             Log.w(TAG, "断开：$reason")
-            main.post { updateNotification("断开：$reason，等重连") }
-            // 画面停在最后一帧，不清屏——清屏反而让人以为崩了
+            main.post {
+                updateNotification("断开：$reason，等重连")
+                showWaiting(true)
+            }
+            // 画面停在最后一帧不清屏，但等待层要重新盖上，免得让人以为还在投
         }
 
         override fun onFrame(frame: CshrFrame.Frame) {
@@ -533,6 +669,8 @@ class MirrorService : Service() {
                     main.post {
                         view?.config = cfg
                         fitToAspect()
+                        // 有配置就说明手机开始推流了，撤掉等待层
+                        showWaiting(false)
                     }
                 }
 
@@ -591,6 +729,9 @@ class MirrorService : Service() {
         root = null
         view = null
         surfaceBox = null
+        waitingView = null
+        waitingText = null
+        titleLabel = null
         server?.stop()
         server = null
         AppState.clearLink()
