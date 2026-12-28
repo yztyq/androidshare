@@ -152,7 +152,7 @@ class MirrorService : Service() {
     private fun panelDims(srcW: Int, srcH: Int): PanelDims {
         val d = resources.displayMetrics.density
         val pad = (2 * d).toInt()
-        val titleH = (30 * d).toInt()
+        val titleH = (32 * d).toInt()
         val keyH = (38 * d).toInt()
         val (uw, uh) = usableSize()
         // 再留 6dp 余量：系统栏高度是估的，贴到像素边上的话底边按键会被裁掉
@@ -246,26 +246,28 @@ class MirrorService : Service() {
         }
 
         // ---- 标题栏：左「−」中名字右「×」，只有空白处能拖
+        // 圆钮直径不能超过标题栏高度，否则会顶出壳的圆角看着像"溢出"
+        val knobSize = minOf((34 * density).toInt(), titleH - (10 * density).toInt())
         val titleBar = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, titleH)
         }
         titleBar.addView(
-            roundKnob(R.drawable.ic_as_minus, "收起来") { minimize() },
-            FrameLayout.LayoutParams((34 * density).toInt(), (34 * density).toInt()).apply {
+            roundKnob(R.drawable.ic_as_minus, "收起来", knobSize) { minimize() },
+            FrameLayout.LayoutParams(knobSize, knobSize).apply {
                 gravity = Gravity.START or Gravity.CENTER_VERTICAL
-                leftMargin = (8 * density).toInt()
+                leftMargin = (6 * density).toInt()
             },
         )
         titleBar.addView(
-            roundKnob(R.drawable.ic_as_close, "断开并关闭") { stopAll("点了关闭"); stopSelf() },
-            FrameLayout.LayoutParams((34 * density).toInt(), (34 * density).toInt()).apply {
+            roundKnob(R.drawable.ic_as_close, "断开并关闭", knobSize) { stopAll("点了关闭"); stopSelf() },
+            FrameLayout.LayoutParams(knobSize, knobSize).apply {
                 gravity = Gravity.END or Gravity.CENTER_VERTICAL
-                rightMargin = (8 * density).toInt()
+                rightMargin = (6 * density).toInt()
             },
         )
         titleLabel = TextView(this).apply {
             text = peerTitle()
-            textSize = 15f
+            textSize = 14f
             setTextColor(titleColor)
             paint.isFakeBoldText = true
             gravity = Gravity.CENTER
@@ -275,8 +277,8 @@ class MirrorService : Service() {
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT,
             ).apply {
-                leftMargin = (52 * density).toInt()
-                rightMargin = (52 * density).toInt()
+                leftMargin = (44 * density).toInt()
+                rightMargin = (44 * density).toInt()
             }
         }
         titleBar.addView(titleLabel)
@@ -397,18 +399,20 @@ class MirrorService : Service() {
     }
 
     /** 标题栏上那个浅灰圆底 + 一个图标的小钮。 */
-    private fun roundKnob(iconRes: Int, desc: String, onClick: () -> Unit): ImageView =
+    /** 标题栏上那个浅灰圆底 + 一个图标的小钮，直径由标题栏高度决定。 */
+    private fun roundKnob(iconRes: Int, desc: String, size: Int, onClick: () -> Unit): ImageView =
         ImageView(this).apply {
             setImageResource(iconRes)
             setColorFilter(knobIconColor)
             contentDescription = desc
             scaleType = ImageView.ScaleType.CENTER_INSIDE
-            val d = resources.displayMetrics.density
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(knobColor)
             }
-            setPadding((9 * d).toInt(), (9 * d).toInt(), (9 * d).toInt(), (9 * d).toInt())
+            // 图标部分留直径的 ~38%，图标自己再缩进一圈，看起来才不顶到圆边
+            val p = (size * 0.30f).toInt()
+            setPadding(p, p, p, p)
             setOnClickListener { onClick() }
         }
 
