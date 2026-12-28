@@ -8,6 +8,9 @@ import java.util.concurrent.ConcurrentHashMap
  * 当前 PSK 由热点口令派生——两端本来就知道这个口令，不需要额外配对交互。
  * 将来换成随机口令或配对码时，只改这里的口令来源，[Auth] 与连接层都不用动。
  *
+ * 口令跟随设置里的 `apPassphrase`：改了它，认证密钥跟着变，两端要么都改、
+ * 要么就验不过。这是这一层唯一有实际约束力的地方。
+ *
  * PBKDF2 迭代 12 万次在手机上约几十毫秒，重连频繁时反复算会拖慢握手，
  * 所以按口令缓存。缓存值是共享数组，调用方**只读不改**。
  */
@@ -21,9 +24,27 @@ object Pairing {
      */
     const val DEFAULT_PASSPHRASE = "AndroidShare#2026"
 
+    @Volatile
+    private var active: String = DEFAULT_PASSPHRASE
+
     private val cache = ConcurrentHashMap<String, ByteArray>()
 
-    fun psk(passphrase: String = DEFAULT_PASSPHRASE): ByteArray =
+    /** 当前生效的口令。 */
+    fun passphrase(): String = active
+
+    /**
+     * 切换口令。空值回落到默认，避免设置里被清空后两端算不出同一个 PSK。
+     *
+     * 切换后旧口令的缓存不删：同进程里可能有连接还在用旧 key 收尾。
+     */
+    fun use(passphrase: String) {
+        val p = passphrase.ifBlank { DEFAULT_PASSPHRASE }
+        if (p == active) return
+        active = p
+        prewarm(p)
+    }
+
+    fun psk(passphrase: String = active): ByteArray =
         cache.computeIfAbsent(passphrase) { Auth.derivePsk(it) }
 
     /**
@@ -35,7 +56,7 @@ object Pairing {
      *
      * 预热失败不报错：真连接时会重算，错误在连接线程上暴露，比在这里吞掉更清楚。
      */
-    fun prewarm(passphrase: String = DEFAULT_PASSPHRASE) {
+    fun prewarm(passphrase: String = active) {
         if (cache.containsKey(passphrase)) return
         Thread({
             try {
