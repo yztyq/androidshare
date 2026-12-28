@@ -27,10 +27,30 @@ object Pairing {
     @Volatile
     private var active: String = DEFAULT_PASSPHRASE
 
+    /**
+     * 配对得到的设备间密钥。一旦配对过，它就优先于口令派生的 PSK——
+     * 这样"改热点口令"不再等于"换认证密钥"，两台设备之间的关系由配对决定。
+     */
+    @Volatile
+    private var pairedKey: ByteArray? = null
+
     private val cache = ConcurrentHashMap<String, ByteArray>()
 
     /** 当前生效的口令。 */
     fun passphrase(): String = active
+
+    /** 是否有配对密钥在用。 */
+    fun isPaired(): Boolean = pairedKey != null
+
+    /**
+     * 设置配对密钥（配对成功或启动时从 [com.androidshare.pair.PairStore] 读出来）。
+     * 传 null 表示未配对，退回口令派生。
+     *
+     * 注意：已经建立的连接不会自动换 key，要重连一次才用上新密钥。
+     */
+    fun usePairKey(key: ByteArray?) {
+        pairedKey = key
+    }
 
     /**
      * 切换口令。空值回落到默认，避免设置里被清空后两端算不出同一个 PSK。
@@ -44,8 +64,10 @@ object Pairing {
         prewarm(p)
     }
 
-    fun psk(passphrase: String = active): ByteArray =
-        cache.computeIfAbsent(passphrase) { Auth.derivePsk(it) }
+    fun psk(passphrase: String = active): ByteArray {
+        pairedKey?.let { return it }
+        return cache.computeIfAbsent(passphrase) { Auth.derivePsk(it) }
+    }
 
     /**
      * 预热。
