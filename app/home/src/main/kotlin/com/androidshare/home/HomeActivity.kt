@@ -105,7 +105,10 @@ class HomeActivity : Activity() {
 
         // 联调入口：am start --ez netAutoStart true 直接拉起网络共享。
         // 红魔的 AutoLaunch 会拦外部 start-foreground-service，走 App 内部启动才放行。
+        // 用完立刻清掉：Activity 因配置变化重建时 getIntent() 仍是同一个 Intent，
+        // 留着 extra 会在重建后再触发一次 onNetClick，那一次判定为「已开启」就把服务关了。
         if (intent?.getBooleanExtra(EXTRA_NET_AUTOSTART, false) == true) {
+            intent.removeExtra(EXTRA_NET_AUTOSTART)
             ui.postDelayed({ onNetClick() }, 800)
         }
     }

@@ -102,6 +102,14 @@ java.lang.InterruptedException
 修法：所有轮询等待统一走 `core` 里的 `sleepQuietly()`，被中断就返回 `false`、调用方直接收工；
 `onDestroy` 里也改成**先掐线程再关热点**，避免看护线程把刚关掉的热点又拉起来。
 
+### 5. 联调入口的 extra 会在 Activity 重建后二次触发
+
+为了绕开红魔 AutoLaunch（它拦外部 `start-foreground-service`），加了个入口：
+`am start --ez netAutoStart true` 进来就自动 `onNetClick()`。第一版没清 extra，
+结果 Activity 因配置变化重建时 `getIntent()` 拿到的还是同一个 Intent，又触发一次，
+而这一回判定成「已开启」，**把服务关掉了** —— 现象就是热点开着开着突然没了、服务记录消失。
+修法：读到就 `intent.removeExtra()`，一次性消费。
+
 ## 四、MAC 白名单（针对「开热点谁都能看到」）
 
 SSID 无法隐藏，退而求其次：转发层只放行指定客户端 MAC。
@@ -144,13 +152,15 @@ iptables -I FORWARD -i <ap> -j DROP
 
 已验通（真机，两端均为 App 内一键触发）：
 
-- 手机侧 App 自行开热点 → 补 NAT → 平板 app 自行接入 → `ping` IP 与域名 0% 丢包
-- 关开关不再崩溃
-- 两台设备 App 均需 Magisk 授权（`su` 要放行），否则 `cmd wifi` 里的 softap / connect-network 调不动
+- 手机侧 App 自行开热点 → 补 NAT → 平板 App 自行接入 → `ping` IP 与域名 0% 丢包
+- **掉线自愈**：手动 `cmd wifi stop-softap` 并把 NAT、`ip_forward` 一起清空，等 70 秒后
+  热点、`ip_forward=1`、MASQUERADE 全部自动还原，平板 `ping 8.8.8.8` 恢复 3/3、0% 丢包
+- 关开关不再崩溃（`sleepQuietly` 之后未再出现 `InterruptedException` 崩溃记录）
+- 两台设备 App 均需 Magisk 授权（`su` 要放行），否则 `cmd wifi` 里的 softap / connect-network 调不动，
+  表现为「服务起来了但热点起不来」——这一条最容易误判成代码问题
 
 未验：
 
 - MAC 白名单规则写入后、非白名单设备是否真被 `DROP`（规则本身还没在真机跑过一轮）
-- 热点被系统自动关掉后，30 秒看护能否如期顶上（只观察过一次自动关闭，未等到看护重开）
-- 平板侧在「热点重开」时的重连时序
+- 平板侧在「热点重开」瞬间的重连时序（本次是 70 秒窗口内完成，未逐秒观测）
 - 流量统计（`AppState.netDownBytes/netUpBytes` 有字段没人写）

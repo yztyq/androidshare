@@ -11,6 +11,7 @@ import com.androidshare.home.AppSettings
 import com.androidshare.net.sleepQuietly
 import java.io.BufferedReader
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
  * 手机侧：用系统软 AP 把移动数据分给平板。
@@ -161,10 +162,20 @@ class SoftApHostService : Service() {
         whitelistApplied = false
     }
 
+    /**
+     * 跑一条 root 命令，带 20 秒超时。
+     *
+     * 不设界很危险：Magisk 万一弹授权框、或者 cmd wifi 卡住，线程就永久挂在
+     * p.waitFor() 上，看护循环从此不动，表现为「热点关了再也不回来」。
+     * 这些命令输出都很短，先等退出再读流不会撑满管道缓冲。
+     */
     private fun sh(cmd: String): String = runCatching {
         val p = ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start()
+        if (!p.waitFor(SHELL_TIMEOUT_SEC, TimeUnit.SECONDS)) {
+            p.destroyForcibly()
+            Log.w(TAG, "shell 超时: $cmd")
+        }
         val out = p.inputStream.bufferedReader().use(BufferedReader::readText)
-        p.waitFor()
         out.trim()
     }.getOrElse {
         Log.w(TAG, "shell 失败: ${it.message}")
@@ -209,5 +220,8 @@ class SoftApHostService : Service() {
 
         /** 看护周期：系统空闲关热点是分钟级，30 秒足够早发现。 */
         private const val WATCHDOG_MS = 30_000L
+
+        /** 单条 root 命令的上限，防止 su 卡住把看护线程挂死。 */
+        private const val SHELL_TIMEOUT_SEC = 20L
     }
 }

@@ -14,6 +14,7 @@ import com.androidshare.home.AppSettings
 import com.androidshare.net.sleepQuietly
 import java.io.BufferedReader
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
  * 平板侧：加入手机的软 AP，并把整机流量交给它。
@@ -72,10 +73,14 @@ class SoftApClient : Service() {
             .find(sh("ip -4 -o addr show wlan0"))
             ?.groupValues?.get(1)
 
+    /** 跑一条 root 命令，带 20 秒超时，理由同手机侧：别让 su 把看护线程挂死。 */
     private fun sh(cmd: String): String = runCatching {
         val p = ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start()
+        if (!p.waitFor(SHELL_TIMEOUT_SEC, TimeUnit.SECONDS)) {
+            p.destroyForcibly()
+            Log.w(TAG, "shell 超时: $cmd")
+        }
         val out = p.inputStream.bufferedReader().use(BufferedReader::readText)
-        p.waitFor()
         out.trim()
     }.getOrElse {
         Log.w(TAG, "shell 失败: ${it.message}")
@@ -116,5 +121,8 @@ class SoftApClient : Service() {
 
         /** 与手机侧同频：热点会被系统关掉再重开，这里跟着重连。 */
         private const val WATCHDOG_MS = 30_000L
+
+        /** 单条 root 命令上限，防止 su 卡住把看护线程挂死。 */
+        private const val SHELL_TIMEOUT_SEC = 20L
     }
 }
