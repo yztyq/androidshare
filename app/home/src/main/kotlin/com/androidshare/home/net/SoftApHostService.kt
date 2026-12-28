@@ -36,6 +36,9 @@ class SoftApHostService : Service() {
     private var whitelistApplied = false
     private var allowedMac: String = ""
 
+    /** 当前实际生效的白名单目标，用来避免每轮看护都重写一遍规则。 */
+    private var appliedMac: String = ""
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForeground(NOTIF_ID, buildNotification("正在开启热点"))
         val s = AppSettings(this)
@@ -64,8 +67,9 @@ class SoftApHostService : Service() {
         applyNat(iface, upstream)
         applyWhitelist(iface, s.clientMac)
         val apIp = firstIpv4(iface) ?: "?"
-        Log.i(TAG, "热点就绪 iface=$iface ip=$apIp 上游=$upstream 白名单=${s.clientMac.ifEmpty { "不限" }}")
-        notify("热点已开 · $apIp · 白名单 ${s.clientMac.ifEmpty { "不限" }}")
+        val who = appliedMac.ifEmpty { "等待客户端接入" }
+        Log.i(TAG, "热点就绪 iface=$iface ip=$apIp 上游=$upstream 白名单=$who")
+        notify("热点已开 · $apIp · $who")
         return true
     }
 
@@ -143,17 +147,42 @@ class SoftApHostService : Service() {
      * 所以固定成：位置 1 = MAC ACCEPT，位置 2 = 其余 DROP，位置 3 = 回程 ACCEPT。
      */
     private fun applyWhitelist(iface: String, mac: String) {
-        clearWhitelist(iface)
-        if (mac.isBlank()) {
-            Log.i(TAG, "白名单为空，不限制客户端")
+        // 两端装的是同一个 APK，客户端不该让人手抄 MAC。
+        // 配置里没填就自动认：从 ARP 表取当前挂在热点上的客户端，谁先连谁被信任；
+        // 配置里填了则以配置为准（换设备、排查时手动钉死用）。
+        val target = mac.ifBlank { learnedClients(iface).firstOrNull().orEmpty() }
+        if (target.isBlank()) {
+            if (appliedMac.isNotBlank()) {
+                clearWhitelist(iface)
+                appliedMac = ""
+            }
+            Log.i(TAG, "还没有客户端连上来，暂不限制")
             return
         }
+        if (target == appliedMac && whitelistPresent(iface)) return
+        clearWhitelist(iface)
         sh("iptables -I FORWARD 3 -o $iface -j ACCEPT")
         sh("iptables -I FORWARD 2 -i $iface -j DROP")
-        sh("iptables -I FORWARD 1 -i $iface -m mac --mac-source $mac -j ACCEPT")
-        allowedMac = mac
+        sh("iptables -I FORWARD 1 -i $iface -m mac --mac-source $target -j ACCEPT")
+        allowedMac = target
+        appliedMac = target
         whitelistApplied = true
-        Log.i(TAG, "白名单已生效：$mac，其余 $iface 流量丢弃")
+        val how = if (mac.isBlank()) "自动信任首个客户端" else "按配置"
+        Log.i(TAG, "白名单已生效：$target（$how），其余 $iface 流量丢弃")
+    }
+
+    /** ARP 表里当前连着热点的客户端 MAC。 */
+    private fun learnedClients(iface: String): List<String> =
+        Regex("""lladdr\s+([0-9a-fA-F:]{17})""")
+            .findAll(sh("ip neigh show dev $iface"))
+            .map { it.groupValues[1].lowercase() }
+            .distinct()
+            .toList()
+
+    private fun whitelistPresent(iface: String): Boolean {
+        val dump = sh("iptables -S FORWARD")
+        return dump.contains("-i $iface -m mac --mac-source $allowedMac -j ACCEPT") &&
+            dump.contains("-i $iface -j DROP")
     }
 
     /**
@@ -176,6 +205,7 @@ class SoftApHostService : Service() {
         repeat(3) { sh("iptables -D FORWARD -i $iface -j DROP") }
         repeat(3) { sh("iptables -D FORWARD -o $iface -j ACCEPT") }
         allowedMac = ""
+        appliedMac = ""
         whitelistApplied = false
     }
 
@@ -238,8 +268,8 @@ class SoftApHostService : Service() {
         private const val CHANNEL = "androidshare_softap"
         private const val NOTIF_ID = 7305
 
-        /** 看护周期：系统空闲关热点是分钟级，30 秒足够早发现。 */
-        private const val WATCHDOG_MS = 30_000L
+        /** 看护周期。自动认客户端也靠它：平板连上来后最多这么久就被信任放行。 */
+        private const val WATCHDOG_MS = 15_000L
 
         /** 单条 root 命令的上限，防止 su 卡住把看护线程挂死。 */
         private const val SHELL_TIMEOUT_SEC = 20L
