@@ -20,6 +20,10 @@ import android.widget.Toast
 import com.androidshare.R
 import com.androidshare.capture.PhoneTelephony
 import com.androidshare.capture.ScreenCaptureService
+import com.androidshare.home.net.P2pClient
+import com.androidshare.home.net.P2pHostService
+import com.androidshare.home.net.SoftApClient
+import com.androidshare.home.net.SoftApHostService
 import com.androidshare.home.net.TunnelVpnService
 import com.androidshare.recv.ReceiverActivity
 import com.androidshare.share.AppState
@@ -98,6 +102,12 @@ class HomeActivity : Activity() {
         }
 
         ui.post(tick)
+
+        // 联调入口：am start --ez netAutoStart true 直接拉起网络共享。
+        // 红魔的 AutoLaunch 会拦外部 start-foreground-service，走 App 内部启动才放行。
+        if (intent?.getBooleanExtra(EXTRA_NET_AUTOSTART, false) == true) {
+            ui.postDelayed({ onNetClick() }, 800)
+        }
     }
 
     override fun onResume() {
@@ -293,25 +303,24 @@ class HomeActivity : Activity() {
      */
     private fun onNetClick() {
         if (AppState.netSharing) {
-            stopService(Intent(this, TunnelVpnService::class.java))
+            stopService(Intent(this, SoftApHostService::class.java))
+            stopService(Intent(this, SoftApClient::class.java))
+            stopService(Intent(this, P2pHostService::class.java))
+            stopService(Intent(this, P2pClient::class.java))
             AppState.netSharing = false
             toast("网络共享已关闭")
             return
         }
-        if (!AppState.connected) {
-            toast("先连上手机，网络共享要借手机的数据")
-            return
-        }
-        val prep = VpnService.prepare(this)
-        if (prep != null) {
-            // 头一次系统要用户点「允许」，这一步没法跳过也没法代劳
-            @Suppress("DEPRECATION")
-            startActivityForResult(prep, REQ_VPN)
-            return
-        }
-        startTunnel()
+        // 软 AP 本身就是系统级能力，不依赖 CSHR 链路
+        val sender = AppSettings(this).isSender
+        val svc = if (sender) SoftApHostService::class.java else SoftApClient::class.java
+        startForegroundService(Intent(this, svc))
+        AppState.netSharing = true
+        toast(if (sender) "热点已开启（本机当网关）" else "正在接入手机热点")
+        Log.i(TAG, "起网络共享服务：${svc.simpleName}")
     }
 
+    /** 旧路线保留：VpnService 隧道，暂时不再从这里启动。 */
     private fun startTunnel() {
         startForegroundService(Intent(this, TunnelVpnService::class.java))
         toast("网络共享已开启")
@@ -358,6 +367,9 @@ class HomeActivity : Activity() {
         private const val REQ_CAPTURE = 1001
         private const val REQ_PERMS = 1002
         private const val REQ_VPN = 1003
+
+        /** 联调入口：am start --ez netAutoStart true 直接拉起网络共享，省掉人工点卡片。 */
+        const val EXTRA_NET_AUTOSTART = "netAutoStart"
 
         /** 权限只问一次，跨 Activity 重建保留。 */
         private var permAsked = false

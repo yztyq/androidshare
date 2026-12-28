@@ -5,6 +5,14 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
 
+    <!-- Wi-Fi Direct：Android 13 起扫描/建组要 NEARBY_WIFI_DEVICES，旧系统回落到定位权限 -->
+    <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES"
+        android:usesPermissionFlags="neverForLocation" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+
     <application
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
@@ -24,6 +32,47 @@
             </intent-filter>
         </activity>
 
+        <!-- 网络共享（当前主线）：手机侧开软 AP 并挂 MAC 白名单 -->
+        <service
+            android:name=".home.net.SoftApHostService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="network_sharing_softap_host" />
+        </service>
+
+        <!-- 网络共享（当前主线）：平板侧把热点作为系统网络建议提交 -->
+        <service
+            android:name=".home.net.SoftApClient"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="network_sharing_softap_client" />
+        </service>
+
+        <!-- 网络共享（备选）：Wi-Fi Direct，红魔这类机型 P2P 被系统服务占着，暂时走不通 -->
+        <service
+            android:name=".home.net.P2pHostService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="network_sharing_p2p_host" />
+        </service>
+
+        <!-- 网络共享：平板侧当 Wi-Fi Direct client -->
+        <service
+            android:name=".home.net.P2pClient"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="network_sharing_p2p_client" />
+        </service>
+
+        <!-- 旧路线：VpnService 隧道，暂留不删 -->
         <!-- 网络共享隧道。BIND_VPN_SERVICE 由系统持有，普通应用无法直接拉起 -->
         <service
             android:name=".home.net.TunnelVpnService"

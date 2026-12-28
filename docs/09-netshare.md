@@ -1,0 +1,156 @@
+# 09 · 网络共享（平板借手机移动数据上网）
+
+四宫格的第四项。目标是：平板自己不插卡，也能用手机那张卡的流量上网，且**不额外装第二个应用** ——
+全部集成在 `com.androidshare` 里，一个包两副面孔：手机侧当网关，平板侧当客户端，跟投屏、通信共享一样。
+
+## 一、走过的路线与结论
+
+| 路线 | 做法 | 结果 |
+|---|---|---|
+| VpnService 隧道 | 平板侧 tun `10.8.0.2/32` + 自写 TCP 栈 + DNS 代理，手机侧真 socket 出口 | **证伪**：两端都没有 Wi-Fi IP（手机只有 `rmnet_data2`、平板只有 lo），隧道要求同网段 TCP 直连，跑不起来 |
+| 软 AP + 系统 NAT | 手机开热点，平板当普通客户端接入 | **可行**，本文件的主线 |
+| Wi-Fi Direct（P2P） | GO/GC 建组 + NAT | **证伪**：见下节 |
+| 静默热点（隐藏 SSID） | `ignore_broadcast_ssid=1` | **做不到**：`cmd wifi start-softap` 不暴露 hidden 参数，`hostapd_cli` 控制面被封 |
+| 热点 + MAC 白名单 | SSID 仍广播，转发层只放行指定 MAC | 当前加固手段 |
+
+### 为什么 P2P 走不通（别再试）
+
+- `dumpsys wifi` 的 `P2pStateMachine` 停在 `P2pDisabledState`，最后一条 `P2pEnabledState.Enter` 之后只有 `DISABLE_P2P`。
+- `mInterfaceInfoCache` 里 `p2p0` 的 `RequestorWs` 同时挂着 **`com.zte.carmateservice`（系统级车机互联服务）** 和我们的 App —— 接口被系统服务攥着。
+- 完整跑一轮 `cmd wifi set-wifi-enabled disabled` → `enabled`，P2P 状态机记录**一条不增**，说明 `WifiService` 压根不往 `WifiP2pServiceImpl` 下发 `ENABLE_P2P`。
+- `wpa_cli` / `hostapd_cli` 的 `PING` 都超时（socket 在 `/data/vendor/wifi/wpa/sockets/`、`/data/vendor/wifi/hostapd/ctrl`，但被 SELinux/权限挡住）。
+
+结论：**非系统签名 App 在这台机器上建不了 P2P 组**，不是调参能解决的。`P2pLink` / `P2pHostService` / `P2pClient` 三个文件保留作备选，换到没有 `com.zte.carmateservice` 的机器上可能可用。
+
+## 二、软 AP 主线
+
+### 起法
+
+```
+cmd wifi start-softap AndroidShare wpa2 '<口令>' -b 2
+```
+
+- SSID `AndroidShare`，2.4G 信道 6 / 2437MHz。口令长于 8 位且带符号。
+- 需要 root：`cmd wifi` 的 softap 子命令只对 shell/system 开放，App 里统一走 `su -c`。
+- 前提是 Wi-Fi 与 AP 并发（`WIFI_FEATURE_AP_STA`）可用，`SupportedFeatures` 里要有 `WIFI_FEATURE_MOBILE_HOTSPOT`。
+
+### 判定成功的标志
+
+```
+dumpsys tethering | grep '<iface> - TetheredState'
+```
+
+AP 接口名不固定（这台是 `wlan2`），要按 `ip -o link show` 里 UP 且不是 `wlan0` 的 `wlan*` 去探测。
+
+## 三、四个必须由 App 自己补的坑（都是实测踩出来的）
+
+### 1. 系统没挂 NAT
+
+热点起来了、平板也拿到 `172.16.242.159/24`，但：
+
+- `/proc/sys/net/ipv4/ip_forward` = **0**
+- `iptables -t nat -S tetherctrl_nat_POSTROUTING` 里**只有建链的 `-N`，没有 `-A MASQUERADE`**
+
+现象就是平板只能 ping 通红魔自己，`ping 8.8.8.8` 报 `Network is unreachable`、域名 `unknown host`。
+所以 `SoftApHostService` 自己补：
+
+```
+echo 1 > /proc/sys/net/ipv4/ip_forward
+iptables -t nat -A tetherctrl_nat_POSTROUTING -o <上游> -j MASQUERADE
+iptables -A FORWARD -i <ap> -o <上游> -j ACCEPT
+iptables -A FORWARD -i <上游> -o <ap> -j ACCEPT
+```
+
+上游接口不能写死 `rmnet_data2` —— 换 SIM 会变，用 `ip route get 8.8.8.8` 让内核告诉你从哪个 `dev` 出去。
+补完之后 8.8.8.8 与域名都是 **0% 丢包**。
+
+### 2. 热点会自己关掉
+
+`SoftApConfiguration` 里 `AutoShutdownEnabled = true`、`ShutdownTimeoutMillis = -1`，
+实测**空转十来分钟就被系统关掉**，表现为平板突然掉线、`dumpsys tethering` 里 `wlan2 - TetheredState` 消失。
+`cmd wifi start-softap` 不暴露关闭自动关机的参数，所以 App 侧做常驻看护：30 秒一轮，
+`TetheredState` 没了就重新起热点、重补 NAT（全部幂等）。
+
+### 3. `WifiNetworkSuggestion` 不会自动连
+
+平板侧最初只用 `WifiNetworkSuggestion`（`setIsAppInteractionRequired(false)`），
+服务起来了、`addNetworkSuggestions` 返回 0（成功），但 `cmd wifi status` 一直是 `Wifi is not connected` ——
+普通应用提交的只是「建议」，进列表不自动接入。
+真正的接入动作改走 root：
+
+```
+cmd wifi connect-network AndroidShare wpa2 '<口令>'
+```
+
+实测 15 秒内连上。建议仍然提交（让系统记住 SSID 的安全性），但不指望它连。
+
+### 4. 关开关会把 App 崩掉
+
+`Thread.sleep` 抛 `InterruptedException` 没人接，一路抛到线程池再到默认未捕获处理器，**整个进程被杀**。
+两次现场：
+
+```
+java.lang.InterruptedException
+  at java.lang.Thread.sleep(Native Method)
+  at com.androidshare.home.net.SoftApHostService.waitForApIface(SoftApHostService.kt:82)
+java.lang.InterruptedException
+  at java.lang.Thread.sleep(Native Method)
+  at com.androidshare.home.net.P2pHostService.waitForGroupIface(P2pHostService.kt:88)
+```
+
+触发条件是「在等待窗口内关掉开关」——`onDestroy` 里 `shutdownNow()` 打断工作线程。
+修法：所有轮询等待统一走 `core` 里的 `sleepQuietly()`，被中断就返回 `false`、调用方直接收工；
+`onDestroy` 里也改成**先掐线程再关热点**，避免看护线程把刚关掉的热点又拉起来。
+
+## 四、MAC 白名单（针对「开热点谁都能看到」）
+
+SSID 无法隐藏，退而求其次：转发层只放行指定客户端 MAC。
+
+```
+iptables -I FORWARD -o <ap> -j ACCEPT
+iptables -I FORWARD -i <ap> -m mac --mac-source <MAC> -j ACCEPT
+iptables -I FORWARD -i <ap> -j DROP
+```
+
+顺序很关键：回程先放开，否则白名单设备能出去但收不到回包。
+`clientMac` 为空时不做限制（便于首次联调）；关闭服务时按记录的 MAC 精确回删。
+
+注意：客户端 MAC 由系统按 SSID 随机化并持久化（实测同一台平板重连仍是 `2a:fb:b7:bb:f9:0f`），
+所以填一次就固定。SSID 依然可见 —— 这是折中，不是隐藏。
+
+## 五、实测数据
+
+| 项 | 值 |
+|---|---|
+| AP 接口 | `wlan2` |
+| AP 地址 | `172.16.242.226/24` |
+| 平板地址 | `172.16.242.159/24` |
+| 平板 MAC | `2a:fb:b7:bb:f9:0f`（按 SSID 随机化，重连不变） |
+| 频段/信道 | 2.4G / 信道 6 / 2437MHz |
+| 链路速率 | 130Mbps，RSSI −35 |
+| `ping 8.8.8.8` | 3/3，0% 丢包，RTT 175–553ms |
+| `ping www.baidu.com` | 2/2，0% 丢包（解析到 `www.a.shifen.com`） |
+| 上游 | 移动数据，`rmnet_data2` |
+
+## 六、端口与组件
+
+- 包名统一 `com.androidshare`
+- `com.androidshare.home.net.SoftApHostService`（TAG `AndroidShareSoftAp`，通知 id 7305）—— 手机侧
+- `com.androidshare.home.net.SoftApClient`（TAG `AndroidShareSoftApCli`，通知 id 7306）—— 平板侧
+- `com.androidshare.net.sleepQuietly` —— 可中断等待，所有轮询点共用
+- 两者都是 `foregroundServiceType="specialUse"`，需 `FOREGROUND_SERVICE_SPECIAL_USE` 权限
+
+## 七、当前状态与未验项
+
+已验通（真机，两端均为 App 内一键触发）：
+
+- 手机侧 App 自行开热点 → 补 NAT → 平板 app 自行接入 → `ping` IP 与域名 0% 丢包
+- 关开关不再崩溃
+- 两台设备 App 均需 Magisk 授权（`su` 要放行），否则 `cmd wifi` 里的 softap / connect-network 调不动
+
+未验：
+
+- MAC 白名单规则写入后、非白名单设备是否真被 `DROP`（规则本身还没在真机跑过一轮）
+- 热点被系统自动关掉后，30 秒看护能否如期顶上（只观察过一次自动关闭，未等到看护重开）
+- 平板侧在「热点重开」时的重连时序
+- 流量统计（`AppState.netDownBytes/netUpBytes` 有字段没人写）
