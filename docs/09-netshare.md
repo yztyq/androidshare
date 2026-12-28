@@ -204,3 +204,21 @@ iptables -I FORWARD -i <ap> -j DROP
 
 - 平板侧在「热点重开」瞬间的重连时序（本次是 70 秒窗口内完成，未逐秒观测）
 - 流量统计（`AppState.netDownBytes/netUpBytes` 有字段没人写）
+
+## 八、UI 真实点击回归（第二轮）
+
+上表是走联调入口（`am start` + `netAutoStart`）触发的。这一轮改成**在界面上点卡片**，走用户真实路径：
+
+| 步骤 | 观测结果 |
+|---|---|
+| 手机点「网络共享」 | `SoftApHostService` 起来、`wlan2 - TetheredState`、`ip_forward=1`、MASQUERADE 到 `rmnet_data2` |
+| 平板点「网络共享」 | 关联拿到 `172.16.242.159/24`，ARP 自动认出 MAC `2a:fb:b7:bb:f9:0f` |
+| 平板上网 | `ping 8.8.8.8` 3/3 0% 丢包；`ping www.baidu.com` 解析到 `183.240.99.224`、2/2 0% 丢包 |
+| 转发规则 | 位置 1 MAC ACCEPT 命中 78 包、位置 2 DROP 0 包、位置 3 回程 ACCEPT |
+| 手机再点一次（关闭） | 服务消失、`TetheredState` 消失、`ip_forward` 回 0、NAT 与 FORWARD 规则全清、**进程存活不崩** |
+| 关掉后再开启 | 热点恢复、平板自动重连仍是 `172.16.242.159`、`ping 8.8.8.8` 3/3、域名 2/2、进程 pid 不变 |
+| 崩溃记录 | `/data/system/dropbox` 最新仍是修复前那两条（10:46、10:53），本轮无新增 |
+
+一个操作层面的坑（不是 App 的问题）：用 `input tap` 点卡片时，若手机这段时间被切到桌面，
+点击会落到桌面图标上、什么都不发生。所以自动化前要先核对 `dumpsys window` 的 `mCurrentFocus`
+是不是本 App，且坐标要用 `uiautomator dump` 现取，别按旧坐标硬点。
