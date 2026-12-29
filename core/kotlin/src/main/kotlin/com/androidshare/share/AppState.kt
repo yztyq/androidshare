@@ -73,6 +73,15 @@ object AppState {
     /** 最近一次收到的短信摘要。 */
     @Volatile var smsText = ""
 
+    /**
+     * 手机那张卡的信号：level 0~4，dBm 原始值。
+     *
+     * 平板自己没卡，界面上要显示"ALsim 信号"只能靠手机通过 OP_SIGNAL 报上来。
+     * -1 / 0 表示还没收到过。
+     */
+    @Volatile var signalLevel = -1
+    @Volatile var signalDbm = 0
+
     /** 当前通话状态描述，空闲时为空串。 */
     @Volatile var callText = ""
 

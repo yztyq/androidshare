@@ -562,3 +562,36 @@ F6-B1 平板下行通话没声音、F8 网络共享 root、F3 投屏中途重连
 ## 3. 状态
 - 已编译、已装平板。
 - 因 G2 未修，围栏修复版仍差一次真机传输截图；其它三项（卡片居中、百分比递增、未完成不许关窗）在上一版已实测成立。
+
+---
+
+# 2026-12-30 03:00 补记：ALsim 四条 + 状态栏图标第三版（overlay 小窗）
+
+## 1. 功能：ALsim（手机那张卡在平板上用）
+
+| 子功能 | 怎么实现的 |
+| --- | --- |
+| 状态栏 AL-sim 信号 | `StatusIconWindow`：`TYPE_APPLICATION_OVERLAY` 的 64dp×状态栏高小窗，白胶囊 + 「AL-sim」+ 4 根柱，`Gravity.TOP or END`、右偏移 148dp，正好落在蓝牙图标左边；`FLAG_NOT_TOUCHABLE` 不挡状态栏点击；level<0（未连）直接 remove |
+| 原生拨号器多一个 ALsim 键 | LSPosed 模块 `MainHook` 挂 `Activity.onResume`，按类名含 `contacts|dialer` 分流，锚点 `dial_btn_panel`（绿键）左侧 addView；按钮宽 84dp、文字只写「ALsim」、居中、13sp 粗体、主色圆角块 |
+| 原生短信多一个 ALsim 发送 | 同一模块，类名含 `Conversation`，锚点 `send_btn_layout`，按钮宽 88dp；收件人靠反射 `mConversation.getRecipients()` |
+| 通话手机端静音、平板端出声 | `CallAudioTap.muteLocal()`：先 `setStreamVolume(0)`，若系统把音量夹回 1 再 `adjustStreamVolume(STREAM_VOICE_CALL, ADJUST_MUTE, 0)`；恢复走 `ADJUST_UNMUTE` + 还原原音量 |
+| 连上即显示「网络共享 · 已连接」 | `AppState.connected` 一置位就刷文案，不等业务通道 |
+
+## 2. Bug：状态栏图标这一格，连翻三次
+
+| Bug 效果 | Bug 原因 | 修复部分 |
+| --- | --- | --- |
+| 往状态栏加图标后，SystemUI 秒崩，LSPosed 连崩三次进安全模式，所有模块失效 | 把自绘 View `addView` 进 `StatusIconContainer`，ColorOS 的 StatusBar 根是 Compose 树，`AbstractComposeView.onMeasure → RootMeasurePolicy.measure` 阶段被外部子 View 打乱直接抛异常 | 这条注入路径整段关掉：`hookStatusBar` 开头判断 `/data/local/tmp/as_sysui_on` 存在才挂，默认不碰 SystemUI |
+| 改用通知 smallIcon，状态栏里什么都没有（连 icon id 都确认是新资源了） | 两个原因叠加：① channel `IMPORTANCE_LOW` 的通知在 Android 15+ 不进状态栏；② 同 id 的 channel 删了再建，系统当"恢复原设置"，重要度还是 LOW | 换新 channel id `androidshare_link_v2` + `IMPORTANCE_DEFAULT`（`setSound(null)`、无振动，不响不弹）；`dumpsys notification` 已见 `importance=3` |
+| 通知图标提上去了，ColorOS 的状态栏仍然不给这一格 | ColorOS 对前台服务/静默通知的状态栏图标有自己的策略，不受 `icon_blacklist` 控制；且 AOSP 的通知图标在左边，与"放蓝牙前面"的诉求天然冲突 | 彻底改道：`StatusIconWindow` 自己开 overlay 小窗贴在状态栏右侧，不进 SystemUI 进程，位置/颜色/格数全可控 |
+| 小窗第一次挂不上：`Can't create handler inside thread ... Looper.prepare()` | 信号回调跑在链路线程 `as-conn-r`，`WindowManager.addView` 需要 Looper | `StatusIconWindow` 内部统一 `Handler(Looper.getMainLooper()).post { }`，update/hide 全部切主线程 |
+| AL-sim 图标在未连接时还残留 | 断链只清了文件，没清窗口 | `stopAll()` 里 `StatusIconWindow.hide()`；`onDisconnected` 保留图标（重连那 1 秒不闪） |
+
+## 3. 状态栏当前效果（已截图）
+- `tmp_screens/y5.png`：桌面状态栏右侧，蓝牙左边一枚白胶囊「AL-sim ▮▮▮▮」，4 格全亮（手机报 level=4 / -61dBm）。
+- 未连接时（`y8.png`）状态栏没有这枚图标 —— 符合"未连接不显示"。
+
+## 4. 仍然没解决的（下一轮）
+- G2 热点名/口令两端派生不一致，重装后要等自动重连或手工"建立连接"。
+- 链路会 30 秒"心跳判死"（手机端日志 `30183ms 无入站帧`），断一次状态栏图标就闪一下；等 G2/心跳一起收。
+- ALsim 短信端到端未验：收件人反射取不到会 toast，需要用真会话测一次。

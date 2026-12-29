@@ -11,6 +11,7 @@ import android.content.IntentFilter
 import android.os.Build
 import android.os.IBinder
 import android.util.Log
+import com.androidshare.R
 import com.androidshare.auth.Pairing
 import com.androidshare.capture.PhoneTelephony
 import com.androidshare.home.file.FileClient
@@ -111,6 +112,8 @@ class LinkService : Service() {
                 // 以前这里直接 stopSelf，界面就一直"未连接"，用户只能反复点——真正的
                 // 问题在下面那行：站住等服务自己把地址等出来。
                 userStopping = false
+                // 信号要一直有人接：手机侧每报一次 OP_SIGNAL，这里写文件 + 刷通知
+                CallBus.addListener(signalListener)
                 startForegroundCompat(
                     buildNotification(if (host.isBlank()) "正在等待对端地址" else "正在连 $host:$port")
                 )
@@ -384,11 +387,51 @@ class LinkService : Service() {
         }
     }
 
+    /**
+     * 手机那张卡的信号：写文件给 LSPosed 模块读，同时刷前台通知。
+     *
+     * 跨 uid 传一个整数，用文件最省事：模块注入在 contacts / mms / systemui 进程里，
+     * 既不能 bind 我们的服务，也不该被广播权限牵着走；/data/local/tmp 是这几方都能读的位置。
+     */
+    private val signalListener = object : CallBus.Listener {
+        override fun onRemoteSignal(slot: Int, level: Int, dBm: Int) {
+            AppState.signalLevel = level
+            AppState.signalDbm = dBm
+            val carrier = AppState.simText.replace("|", "/").take(12)
+            FileLog.i(TAG, "ALsim 信号 level=$level ${dBm}dBm")
+            Thread {
+                runCatching {
+                    RootShell.exec(
+                        "echo '${level}|${carrier}|${dBm}' > /data/local/tmp/as_alsim.signal" +
+                            " && chmod 644 /data/local/tmp/as_alsim.signal", 5
+                    )
+                }
+            }.start()
+            updateNotification("ALsim 信号 ${bars(level)} · ${carrier}")
+            // 状态栏那格「AL-sim」：overlay 小窗，蓝牙图标左边，格数跟着信号走
+            StatusIconWindow.update(applicationContext, level)
+        }
+    }
+
+    /** level 0~4 → 1~5 段方波，界面上直接看得出强弱。 */
+    private fun bars(level: Int): String = "▁▂▃▄▅".take(level.coerceIn(0, 4) + 1)
+
     private fun stopAll(reason: String) {
         userStopping = true
         // 先断电话出口，避免停止过程中还有通话往死链路里写
         CallBus.sender = null
+        CallBus.removeListener(signalListener)
         FileLink.sender = null
+        // 链路一断就把信号文件删掉：状态栏那枚 AL-sim 靠"文件在不在"决定显示与否，
+        // 留着旧值会让它在没连接时还亮着（用户要求未连接不显示）。
+        AppState.signalLevel = -1
+        // 未连接就把状态栏那格 AL-sim 收掉（用户要求：没连上不显示）
+        StatusIconWindow.hide()
+        Thread {
+            runCatching { RootShell.exec("rm -f /data/local/tmp/as_alsim.signal", 5) }
+        }.start()
+        // 未连接就不该在状态栏留那格 AL-sim（用户要求），直接把前台通知撤掉
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         FileLog.i(TAG, "停止链路：$reason")
         waitThread?.interrupt()
         waitThread = null
@@ -422,10 +465,19 @@ class LinkService : Service() {
 
     private fun createChannel() {
         val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        // LOW 重要度的通知在 Android 15+ 上不进状态栏，图标就看不见；这里必须是 DEFAULT，
+        // 但通道本身设成无声无振动，所以仍然不会响、不会弹横幅。
+        val old = nm.getNotificationChannel(CHANNEL)
+        if (old != null && old.importance < NotificationManager.IMPORTANCE_DEFAULT) {
+            nm.deleteNotificationChannel(CHANNEL)
+        }
         if (nm.getNotificationChannel(CHANNEL) == null) {
-            nm.createNotificationChannel(
-                NotificationChannel(CHANNEL, "通信共享链路", NotificationManager.IMPORTANCE_LOW),
-            )
+            val ch = NotificationChannel(CHANNEL, "通信共享链路", NotificationManager.IMPORTANCE_DEFAULT)
+            ch.setSound(null, null)
+            ch.enableVibration(false)
+            ch.setShowBadge(false)
+            ch.lockscreenVisibility = Notification.VISIBILITY_SECRET
+            nm.createNotificationChannel(ch)
         }
     }
 
@@ -433,9 +485,27 @@ class LinkService : Service() {
         Notification.Builder(this, CHANNEL)
             .setContentTitle("安卓互联 · 通信共享")
             .setContentText(text)
-            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+            .setSmallIcon(signalIcon())
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setShowWhen(false)
             .build()
+
+    /**
+     * 状态栏那格图标：4 根柱按当前信号点亮，颜色由系统统一染色 —— 所以看上去跟蓝牙、
+     * 电量那一排是同一个颜色，弱网就是 2 格，满格 4 格。
+     *
+     * 2026-12-30 换过一次实现：原来是 LSPosed 往 SystemUI 的状态栏布局里 addView，
+     * 实测会让 SystemUI 在 Compose measure 阶段崩、连崩 3 次把 LSPosed 打进安全模式，
+     * 所以改成走通知 smallIcon —— 同样是状态栏图标，但一毫秒都不碰系统界面进程。
+     */
+    private fun signalIcon(): Int = when (AppState.signalLevel) {
+        0 -> R.drawable.ic_alsim_1
+        1 -> R.drawable.ic_alsim_2
+        2 -> R.drawable.ic_alsim_3
+        3, 4 -> R.drawable.ic_alsim_4
+        else -> R.drawable.ic_alsim_0
+    }
 
     private fun startForegroundCompat(n: Notification) {
         // 与 SoftApHostService 一个路子：specialUse，不带 type 的 startForeground 在
@@ -450,7 +520,9 @@ class LinkService : Service() {
 
     companion object {
         private const val TAG = "AndroidShareLink"
-        private const val CHANNEL = "androidshare_link"
+        // 换过一次 id：同 id 删了再建会被系统当作"恢复原通道"，重要度还是 LOW，
+        // 状态栏就不显示图标，所以直接起一个新 id。
+        private const val CHANNEL = "androidshare_link_v2"
         private const val NOTIF_ID = 7303
 
         const val ACTION_START = "com.androidshare.link.START"

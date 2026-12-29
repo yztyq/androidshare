@@ -19,6 +19,6 @@
         <!-- 作用域写进去，装上后 LSPosed 自动勾选，用户不必手动找 -->
         <meta-data
             android:name="xposedscope"
-            android:value="com.android.contacts;com.android.mms" />
+            android:value="com.android.contacts;com.android.mms;com.android.systemui" />
     </application>
 </manifest>

@@ -480,13 +480,10 @@ class HomeActivity : Activity() {
         }
         if (subTitle.text?.toString() != statusText) subTitle.text = statusText
 
-        // 网络共享：隧道开着、链路也在，两件事都真才点亮
-        val netOn = AppState.netSharing && AppState.connected
-        val netText = when {
-            !AppState.connected -> "需先连上手机"
-            AppState.netSharing -> "网络共享 · 已开启"
-            else -> "网络共享 · 未开启"
-        }
+        // 网络共享：两端连上就等于在共享了（用户 2026-12-30 定的口径）。
+        // 以前要等隧道/VPN 就绪才点亮，结果是"明明能上网，卡片还写未开启"。
+        val netOn = AppState.connected
+        val netText = if (AppState.connected) "网络共享 · 已连接" else "需先连上手机"
         setFeature(iconNet, dotNet, subNet, netOn, netText)
 
         // 通信共享（通话 + 短信）"能不能用"从哪看，取决本机角色：

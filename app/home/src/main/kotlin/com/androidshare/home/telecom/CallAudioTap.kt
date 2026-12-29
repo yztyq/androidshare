@@ -35,8 +35,14 @@ object CallAudioTap {
     private var thread: Thread? = null
     private var callback: Any? = null
 
+    /** 静音用：通话中把手机本地听筒压到 0，声音只从平板出。 */
+    private var appCtx: Context? = null
+    private var am: android.media.AudioManager? = null
+    private var prevVoiceVol = -1
+
     fun enable(ctx: Context) {
         val app = ctx.applicationContext
+        appCtx = app
         if (callback != null) return
         if (Build.VERSION.SDK_INT < 31) {
             FileLog.w(TAG, "系统太旧，拿不到通话状态回调")
@@ -72,17 +78,71 @@ object CallAudioTap {
         }
         rec = r
         running = true
+        muteLocal()
         thread = Thread({
             val buf = ByteArray(BYTES_PER_FRAME)
+            var lastMute = System.currentTimeMillis()
             while (running) {
                 val n = runCatching { r.read(buf, 0, buf.size) }.getOrDefault(-1)
                 if (n > 0) {
                     // 满帧直接复用缓冲：CshrFrame 组帧时会拷走，不需要再分配
                     CallBus.send(CshrFrame.AUDIO, if (n == buf.size) buf else buf.copyOf(n))
                 }
+                // 通话建立时电话栈会把 VOICE_CALL 音量重新设回去，所以每 2 秒重申一次。
+                // 这里只是本地 AudioManager 调用，不涉及 su，代价可以忽略。
+                val now = System.currentTimeMillis()
+                if (now - lastMute > 2000) {
+                    lastMute = now
+                    muteLocal()
+                }
             }
         }, "share-audio-tap").also { it.start() }
         FileLog.i(TAG, "通话音频采集中")
+    }
+
+    /**
+     * 手机本地静音：通话中把 STREAM_VOICE_CALL 压到 0。
+     *
+     * 用户要的效果是"手机贴耳朵也听不见、只有平板出声"。VOICE_DOWNLINK 是在音量
+     * 控制的下游取的，把音量置 0 只影响本地喇叭，不影响推给平板的那一路。
+     */
+    @Synchronized
+    private fun muteLocal() {
+        val c = appCtx ?: return
+        val a = am ?: (c.getSystemService(Context.AUDIO_SERVICE)
+            as? android.media.AudioManager).also { am = it }
+        if (a == null) return
+        runCatching {
+            if (prevVoiceVol < 0) {
+                prevVoiceVol = a.getStreamVolume(android.media.AudioManager.STREAM_VOICE_CALL)
+            }
+            // Android 12+ 把 STREAM_VOICE_CALL 的最低音量夹到 1，setStreamVolume(0) 只会得到
+            // "最小音量"，贴着耳朵还是能听见。必须走 ADJUST_MUTE 才真正静音。
+            a.setStreamVolume(android.media.AudioManager.STREAM_VOICE_CALL, 0, 0)
+            if (a.getStreamVolume(android.media.AudioManager.STREAM_VOICE_CALL) > 0) {
+                a.adjustStreamVolume(
+                    android.media.AudioManager.STREAM_VOICE_CALL,
+                    android.media.AudioManager.ADJUST_MUTE, 0
+                )
+            }
+        }.onFailure { FileLog.w(TAG, "本地静音失败：${it.message}") }
+    }
+
+    /** 通话结束把音量还回去，别把手机永久静音。 */
+    @Synchronized
+    private fun restoreLocal() {
+        val a = am ?: return
+        if (prevVoiceVol >= 0) {
+            runCatching {
+                a.adjustStreamVolume(
+                    android.media.AudioManager.STREAM_VOICE_CALL,
+                    android.media.AudioManager.ADJUST_UNMUTE, 0
+                )
+                a.setStreamVolume(android.media.AudioManager.STREAM_VOICE_CALL, prevVoiceVol, 0)
+            }
+            FileLog.i(TAG, "本地音量已恢复 $prevVoiceVol")
+        }
+        prevVoiceVol = -1
     }
 
     /**
@@ -134,6 +194,7 @@ object CallAudioTap {
             runCatching { it.release() }
         }
         rec = null
+        restoreLocal()
         FileLog.i(TAG, "通话音频采集停止")
     }
 }
