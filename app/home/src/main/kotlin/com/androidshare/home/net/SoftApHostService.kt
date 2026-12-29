@@ -69,7 +69,7 @@ class SoftApHostService : Service() {
             // 空转约 10 分钟就被系统关掉（实测走了一轮：热点自己没了、平板掉线）。
             // 所以这里是常驻看护——掉了重新顶上，每轮把 NAT 补齐（幂等）。
             while (!Thread.currentThread().isInterrupted) {
-                if (!ensureApUp(s)) notify(NotifHub.text(false, true))
+                if (!ensureApUp(s)) notify(NotifHub.text(AppState.connected, true))
                 // 每轮 ensureApUp 要问 `dumpsys tethering` 和 `cmd wifi`，全是找 system_server
                 // 要答案，频率太高就是往整机的负载上加码（这台平板内存本来就吃紧）。
                 // 通道已经连上时说明一切正常，把间隔拉开；还没连上才按 15 秒盯。
@@ -159,7 +159,7 @@ class SoftApHostService : Service() {
 
         val who = appliedMac.ifEmpty { "等待客户端接入" }
         FileLog.i(TAG, "热点就绪 ssid=${s.apSsidInUse} iface=$iface ip=$apIp 上游=$upstream 白名单=$who 对端=${AppState.peerIp.ifEmpty { "?" }}")
-        notify(NotifHub.text(true, true))
+        // 状态文案交给 LinkServerService 按真实接入情况写，这里只在热点起不来时提示一次。
         return true
     }
 

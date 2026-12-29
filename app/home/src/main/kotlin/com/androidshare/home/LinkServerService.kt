@@ -129,6 +129,11 @@ class LinkServerService : Service() {
                         AppState.attachLink()
                     }
                     telephony?.pushAll()
+                    // 通知栏那一条跟着真实接入状态走：不然平板明明进来了，手机上还写着「等待平板接入」
+                    runCatching {
+                        (getSystemService(NOTIFICATION_SERVICE) as NotificationManager)
+                            .notify(NOTIF_ID, NotifHub.build(this@LinkServerService, NotifHub.text(true, true)))
+                    }
                 }
 
                 override fun onClientDisconnected(reason: String) {
@@ -136,6 +141,10 @@ class LinkServerService : Service() {
                     if (refHeld) {
                         refHeld = false
                         AppState.detachLink()
+                    }
+                    runCatching {
+                        (getSystemService(NOTIFICATION_SERVICE) as NotificationManager)
+                            .notify(NOTIF_ID, NotifHub.build(this@LinkServerService, NotifHub.text(AppState.connected, true)))
                     }
                 }
 

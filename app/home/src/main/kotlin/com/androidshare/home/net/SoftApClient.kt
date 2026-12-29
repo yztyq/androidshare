@@ -75,7 +75,8 @@ class SoftApClient : Service() {
                 // 每条 `cmd wifi status` 都要 system_server 应答，peak 时段就是给整机添堵。
                 // 已经接上了也还要看：系统随时可能把这个热点换掉，间隔放长到 30 秒即可。
                 val wait = if (ip != null) CONNECTED_MS else RETRY_MS
-                notify(NotifHub.text(ip != null, false))
+                // 状态文案只由 LinkService（真实会话状态）写，这里别去覆盖：
+                // 走家用 Wi-Fi 时本服务查不到热点 IP，一覆盖就会把「已连接」刷回「正在连接手机」。
                 if (!sleepQuietly(wait)) return@execute
             }
         }

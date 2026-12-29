@@ -651,3 +651,9 @@ F6-B1 平板下行通话没声音、F8 网络共享 root、F3 投屏中途重连
 ### 验收（2026-12-30 03:3x）
 - 平板与手机 `dumpsys notification` 均只剩 `id=7300`（另有一条 `id=0` 是系统的分组摘要，不是我们的），手机端 `vis=SECRET`。
 - 平板截图：蓝牙开 → AL-sim 紧贴蓝牙左侧；蓝牙关 → 紧贴定位图标左侧；全程只有一枚。
+
+### 补修：通知文案必须跟真实会话一致
+- 症状：两端明明已连（日志「会话认证通过，通道可用」），通知栏却一直写「正在连接手机 / 等待平板接入」。
+- 原因：`SoftApClient` 每 30 秒按「本服务有没有拿到热点 IP」重发一次状态文案，走家用 Wi-Fi 时它拿不到 IP，就把已经连上的状态刷回未连接；手机端 `LinkServerService` 只写一次开场白，平板接入后没人更新。
+- 修复：状态文案只由真实会话驱动——`SoftApClient` 循环、`SoftApHostService` 热点就绪时都不再写通知；`LinkServerService.onClientConnected` 写「已连接 · 平板已接入」、`onClientDisconnected` 按 `AppState.connected` 回落；平板侧仍由 `LinkService.onAuthenticated / onDisconnected` 写。
+- 验收：平板 `android.text=已连接 · 手机在线`，手机 `android.text=已连接 · 平板已接入`。
