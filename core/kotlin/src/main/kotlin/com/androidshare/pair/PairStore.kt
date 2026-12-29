@@ -103,7 +103,19 @@ class PairStore(context: Context) {
             pairKey = key,
             pairedAt = System.currentTimeMillis(),
         )
-        val rest = devices().filterNot { it.peerId == peerId }
+        // 同一台设备重装 App 之后 deviceId 会重新生成，旧记录就留在列表里变成
+        // "两条同名设备"；而旧那条的 pairKey 早已作废，用户点到它必然"点了没反应"
+        // （对端会判签名不符）。所以除了按 peerId 覆盖，还要把"名字+版本+平台+内核
+        // 四项全同"的旧记录一并清掉——这四项同时相同，基本只能是同一台机器同一套系统。
+        val old = devices().filterNot { it.peerId == peerId }
+        val stale = old.filter {
+            peerName.isNotBlank() && peerName != "—" &&
+                it.peerName == peerName &&
+                it.peerVersion == peerVersion &&
+                it.peerPlatform == peerPlatform &&
+                it.peerKernel == peerKernel
+        }
+        val rest = old.filterNot { s -> stale.any { it.peerId == s.peerId } }
         val next = (listOf(fresh) + rest).take(MAX_DEVICES)
         write(next, activeId = peerId)
     }

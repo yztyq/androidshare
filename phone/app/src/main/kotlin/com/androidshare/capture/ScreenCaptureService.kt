@@ -183,7 +183,7 @@ class ScreenCaptureService : Service() {
         AppState.casting = true
 
         // 4. 通信共享与投屏共用同一条链路：投屏只管画面，RIL 信令走同一个 socket
-        telephony = PhoneTelephony(
+        telephony = PhoneTelephony.get(
             ctx = this,
             sink = { type, payload -> link?.send(type, payload) ?: false },
         ).also { it.start() }
@@ -268,7 +268,13 @@ class ScreenCaptureService : Service() {
 
     private fun stopAll(reason: String) {
         Log.i(TAG, "停止采集：$reason")
-        AppState.clearLink()
+        // 同 MirrorService：只清"我在采集"这一层。手机同时还有 7303 的通信共享连接，
+        // 这条采集链路停掉不代表整台设备的通道断了，clearLink() 会把那边的"已连接"一起吹掉。
+        if (refHeld) {
+            refHeld = false
+            AppState.detachLink()
+        }
+        AppState.casting = false
 
         telephony?.stop()
         telephony = null

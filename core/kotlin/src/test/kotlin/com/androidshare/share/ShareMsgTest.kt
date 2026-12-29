@@ -23,8 +23,38 @@ class ShareMsgTest {
     @Test
     fun simEncodedLengthIsExact() {
         val v = ShareMsg.SimState(0, 5, 4, "CMCC", "13800138000")
-        // 1 op + 3 标量 + (2+4) + (2+11)
-        assertEquals(1 + 3 + 6 + 13, ShareMsg.encodeSim(v).size)
+        // 1 op + 3 标量 + (2+4) + (2+11) + 卡身份四项各 2 字节空串长度前缀
+        assertEquals(1 + 3 + 6 + 13 + 8, ShareMsg.encodeSim(v).size)
+    }
+
+    @Test
+    fun simCarriesCardIdentity() {
+        val v = ShareMsg.SimState(
+            slot = 0, simState = 5, signalLevel = 3, carrier = "中国移动", number = "+8613800138000",
+            iccid = "898602A1248747245253", imsi = "460025137284525", mcc = "460", mnc = "02",
+        )
+        val back = ShareMsg.decodeSim(ShareMsg.encodeSim(v))
+        assertEquals(v, back)
+        assertEquals("898602A1248747245253", back.iccid)
+        assertEquals("460", back.mcc)
+        assertEquals("02", back.mnc)
+    }
+
+    @Test
+    fun simDecodesLegacyFrameWithoutIdentity() {
+        // 老版本帧到 number 就结束，新解码器必须补空串而不是抛异常
+        val legacy = java.nio.ByteBuffer.allocate(1 + 3 + 2 + 4 + 2 + 11)
+            .order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            .put(ShareMsg.OP_SIM.toByte())
+            .put(0).put(5).put(4)
+            .putShort(4).put("CMCC".toByteArray())
+            .putShort(11).put("13800138000".toByteArray())
+            .array()
+        val back = ShareMsg.decodeSim(legacy)
+        assertEquals("CMCC", back.carrier)
+        assertEquals("13800138000", back.number)
+        assertEquals("", back.iccid)
+        assertEquals("", back.imsi)
     }
 
     @Test

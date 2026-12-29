@@ -5,13 +5,62 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
 
+    <!-- 自建电话账号（self-managed）：不需要系统签名，也不用占用 SIM 槽 -->
+    <uses-permission android:name="android.permission.MANAGE_OWN_CALLS" />
+    <!-- 主动发起呼叫（placeCall 走自己的电话账号） -->
+    <uses-permission android:name="android.permission.CALL_PHONE" />
+    <!-- 平板要发短信时，由手机侧用本机 SIM 真实发出 -->
+    <uses-permission android:name="android.permission.SEND_SMS" />
+    <!-- 手机侧把收到的短信转发给平板（SMS_RECEIVED） -->
+    <uses-permission android:name="android.permission.RECEIVE_SMS" />
+
+    <!-- 作为默认电话应用时读通话状态（InCallService 也要求有它） -->
+    <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+
+    <!--
+      注册「可选 SIM」电话账号要的两个特权权限：
+      REGISTER_SIM_SUBSCRIPTION 是注册 CAPABILITY_SIM_SUBSCRIPTION 账号的前提，
+      MODIFY_PHONE_STATE 管账号启用与通话控制。
+      两者都是 signature|privileged，只有 priv-app + privapp-permissions 白名单
+      才放得开（模块见 magisk/androidshare-pad/）。这里必须声明，
+      否则白名单写了也没用——PackageManager 只给"已请求"的权限开白。
+    -->
+    <uses-permission android:name="android.permission.REGISTER_SIM_SUBSCRIPTION" />
+    <uses-permission android:name="android.permission.MODIFY_PHONE_STATE" />
+    <!-- 通话界面里的免提切换 -->
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <!-- 通话界面要能盖在锁屏上 -->
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+
+    <!--
+      通话音频下行采集。这三个是 signature|privileged 权限，普通安装（哪怕 -g）拿不到，
+      必须把 APK 装进 priv-app 并在 privapp-permissions 白名单放行，
+      模块见 magisk/androidshare-audio/。缺权限时采集会静默失败，不影响拨号。
+    -->
+    <uses-permission android:name="android.permission.CAPTURE_AUDIO_OUTPUT" />
+    <uses-permission android:name="android.permission.CAPTURE_VOICE_COMMUNICATION_OUTPUT" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_ROUTING" />
+
+    <!-- 文件管理：浏览内部存储 / SD / U 盘。
+         MANAGE_EXTERNAL_STORAGE 是 Android 11+ 读整棵 /storage/emulated/0 的前提，
+         旧系统回落到 READ_EXTERNAL_STORAGE。 -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+    <uses-permission
+        android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
+
     <!-- Wi-Fi Direct：Android 13 起扫描/建组要 NEARBY_WIFI_DEVICES，旧系统回落到定位权限 -->
     <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES"
         android:usesPermissionFlags="neverForLocation" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <!-- 读 Wi-Fi 网络的 LinkProperties 拿默认网关（手机热点地址）。没有它，
+         ConnectivityManager.allNetworks/getLinkProperties 直接返回空，
+         平板就拿不到手机地址、永远连不上 7303。 -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <!-- 配对扫描靠蓝牙：Android 12 起是三个运行时权限，11 及以下仍走定位权限 -->
     <uses-permission
@@ -51,6 +100,35 @@
             </intent-filter>
         </activity>
 
+        <!-- 文件管理：双栏浏览器（左栏位置、右栏文件），照 x-plore 的形态做 -->
+        <activity
+            android:name=".home.file.FileManagerActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:exported="false"
+            android:label="@string/feat_file"
+            android:theme="@style/Theme.AndroidShare.Window" />
+
+        <!-- 文件管理打开文件用：把选中的文件以 content:// 交给外部应用 -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.files"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+
+        <!-- 手机侧监听：等平板连进来，把 SIM/信号与本机拨号能力借出去 -->
+        <service
+            android:name=".home.LinkServerService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="commshare_link_server" />
+        </service>
+
         <!-- 通信共享 / 网络共享出口：只连链路，不采集屏幕（不需要投屏授权） -->
         <service
             android:name=".home.LinkService"
@@ -60,6 +138,167 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="commshare_link" />
         </service>
+
+        <!-- 通话出口：系统把「拨号器拨号」交给这里，再由通道转给手机真实拨出 -->
+        <service
+            android:name=".home.telecom.ShareConnectionService"
+            android:exported="true"
+            android:permission="android.permission.BIND_TELECOM_CONNECTION_SERVICE">
+            <intent-filter>
+                <action android:name="android.telecom.ConnectionService" />
+            </intent-filter>
+        </service>
+
+        <!--
+          默认电话角色要的那一层：系统只把通话交给「默认电话应用」的 InCallService。
+          有它，桌面「电话」图标、联系人拨号、通话界面才真正由本应用接管。
+        -->
+        <service
+            android:name=".home.dialer.ShareInCallService"
+            android:exported="true"
+            android:permission="android.permission.BIND_INCALL_SERVICE">
+            <intent-filter>
+                <action android:name="android.telecom.InCallService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.telecom.IN_CALL_SERVICE_UI"
+                android:value="true" />
+        </service>
+
+        <!-- 拨号盘：桌面「电话」图标与 tel: 意图都进这里 -->
+        <activity
+            android:name=".home.dialer.DialerActivity"
+            android:exported="true"
+            android:launchMode="singleTop">
+            <intent-filter>
+                <action android:name="android.intent.action.DIAL" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="tel" />
+            </intent-filter>
+            <!--
+              系统判定「能不能当默认电话应用」时要找的正是这一条：action=DIAL、
+              不带 data 的声明（隐式 intent 会自带 DEFAULT，所以这里必须有它）。
+              少了它，add-role-holder 会报
+              "not qualified ... missing RequiredComponent{action=DIAL}"。
+            -->
+            <intent-filter>
+                <action android:name="android.intent.action.DIAL" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
+        <!--
+          桌面入口只保留「安卓互联」一个。
+          以前电话 / 短信各有一个 activity-alias 顶着独立图标，用户看到的是三个入口，
+          而真正该点的只有中间那个（手机上甚至两个都点不出东西）。现在别名还在
+          （内部跳转、旧快捷方式不失效），只是不再占用桌面。
+        -->
+        <activity-alias
+            android:name=".home.dialer.DialerEntry"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher"
+            android:label="电话"
+            android:roundIcon="@mipmap/ic_launcher_round"
+            android:targetActivity=".home.dialer.DialerActivity" />
+
+        <!-- 通话中界面：系统版由 InCallService 拉起，回退版由拨号盘自己拉起 -->
+        <activity
+            android:name=".home.dialer.InCallActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:launchMode="singleTop" />
+
+        <!-- 短信会话列表：桌面「短信」图标与 sms: 意图都进这里 -->
+        <activity
+            android:name=".home.sms.SmsActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.SENDTO" />
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="sms" />
+                <data android:scheme="smsto" />
+            </intent-filter>
+        </activity>
+
+        <activity-alias
+            android:name=".home.sms.SmsEntry"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher"
+            android:label="短信"
+            android:roundIcon="@mipmap/ic_launcher_round"
+            android:targetActivity=".home.sms.SmsActivity" />
+
+        <!--
+          会话页同时承担「快速回复」入口（RESPOND_VIA_MESSAGE）：
+          这是默认短信角色要求的第三个组件。系统拨号器/来电界面在通话中
+          「用短信回复」就发这个 intent 过来，由我们接管。
+        -->
+        <activity
+            android:name=".home.sms.SmsThreadActivity"
+            android:exported="true"
+            android:permission="android.permission.SEND_RESPOND_VIA_MESSAGE">
+            <intent-filter>
+                <action android:name="android.intent.action.RESPOND_VIA_MESSAGE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="sms" />
+                <data android:scheme="smsto" />
+                <data android:scheme="mms" />
+                <data android:scheme="mmsto" />
+            </intent-filter>
+        </activity>
+
+        <!--
+          默认短信角色的资格凭据：系统判"谁能当短信应用"看的就是这个接收器
+          （SMS_DELIVER + BROADCAST_SMS 保护），没有它角色申请直接不合格。
+        -->
+        <receiver
+            android:name=".home.sms.SmsReceiver"
+            android:exported="true"
+            android:permission="android.permission.BROADCAST_SMS">
+            <intent-filter android:priority="999">
+                <action android:name="android.provider.Telephony.SMS_DELIVER" />
+            </intent-filter>
+        </receiver>
+
+        <!-- 手机侧：把本机收到的短信转发给平板 -->
+        <receiver
+            android:name=".home.telecom.SmsForwardReceiver"
+            android:exported="true"
+            android:permission="android.permission.BROADCAST_SMS">
+            <intent-filter android:priority="999">
+                <action android:name="android.provider.Telephony.SMS_RECEIVED" />
+            </intent-filter>
+        </receiver>
+
+        <!-- 默认短信角色的第二张资格凭据：WAP push（彩信）接收器，见 MmsReceiver 注释 -->
+        <receiver
+            android:name=".home.sms.MmsReceiver"
+            android:exported="true"
+            android:permission="android.permission.BROADCAST_WAP_PUSH">
+            <intent-filter>
+                <action android:name="android.provider.Telephony.WAP_PUSH_DELIVER" />
+                <data android:mimeType="application/vnd.wap.mms-message" />
+            </intent-filter>
+        </receiver>
+
+        <!--
+          自带拨号器 / 短信应用改投入口：LSPosed 注入模块在 com.android.contacts、
+          com.android.mms 里把 placeCall / SmsManager 拦下后，发显式广播到这里。
+          exported 是必须的（发广播的是另一个 uid 的进程），但它只做转发，
+          不做任何需要权限的动作；号码本身也不在这里落盘。
+        -->
+        <receiver
+            android:name=".home.telecom.NativeDialReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.androidshare.action.NATIVE_DIAL" />
+                <action android:name="com.androidshare.action.NATIVE_SMS" />
+            </intent-filter>
+        </receiver>
 
         <!-- 网络共享（当前主线）：手机侧开软 AP 并挂 MAC 白名单 -->
         <service

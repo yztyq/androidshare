@@ -50,6 +50,25 @@ object ShareMsg {
     /** 平板 -> 手机：请求全量同步（SIM + 通话 + 最近短信）。 */
     const val OP_SYNC = 0x15
 
+    /**
+     * 投屏控制（无载荷，只带 op 首字节）。
+     *
+     * 投屏本身走独立的一条连接（7301，视频帧不适合塞进这条业务通道），
+     * 但"谁让谁开始"必须走这条已经建好的通道：
+     *  - 平板点投屏 → [OP_CAST_REQ] 让手机去要采集授权；
+     *  - 手机开始采集前 → [OP_CAST_OFFER] 告诉平板先把监听端立起来；
+     *  - 任一方停止 → [OP_CAST_STOP]。
+     * 缺了这三条信令，两端只能各点各的：手机点了平板没在听，平板点了手机没在采，
+     * 表现就是"投屏不正常"。
+     */
+    const val OP_CAST_REQ = 0x16
+
+    /** 手机 -> 平板：我马上开始发画面，你把 7301 监听起来。 */
+    const val OP_CAST_OFFER = 0x17
+
+    /** 任一方 -> 对方：这轮投屏结束了。 */
+    const val OP_CAST_STOP = 0x18
+
     /** 手机 -> 平板：应答任意请求。 */
     const val OP_RESULT = 0x20
 
@@ -58,6 +77,12 @@ object ShareMsg {
     const val CALL_IDLE = 0
     const val CALL_RINGING = 1
     const val CALL_OFFHOOK = 2
+
+    /**
+     * 只在本机用（不上线传输）：从自带拨号器拨出去、还没拿到手机侧回音时的状态。
+     * 手机侧只会推 IDLE/RINGING/OFFHOOK 这三种，所以这里用 3 不会撞。
+     */
+    const val CALL_DIALING = 3
 
     // ------------------------------------------------------------ 数据类
 
@@ -68,6 +93,18 @@ object ShareMsg {
         val signalLevel: Int,
         val carrier: String,
         val number: String,
+        /**
+         * 卡身份三件套。Android 10+ 把 ICCID / IMSI 对普通应用屏蔽了
+         * （`getSimSerialNumber()` / `getSubscriberId()` 恒返回空），
+         * 只有 root 能读到；取不到就是空串，接收端按"未知"处理。
+         *
+         * 追加在尾部，老版本帧解到 [number] 就结束，靠 [decodeSim] 的
+         * 剩余长度判断兜住，不会把老帧解崩。
+         */
+        val iccid: String = "",
+        val imsi: String = "",
+        val mcc: String = "",
+        val mnc: String = "",
     )
 
     data class CallState(
@@ -146,13 +183,21 @@ object ShareMsg {
 
     fun encodeSim(v: SimState): ByteArray {
         val b = alloc(4 + 2 + v.carrier.toByteArray(Charsets.UTF_8).size + 2 +
-                v.number.toByteArray(Charsets.UTF_8).size)
+                v.number.toByteArray(Charsets.UTF_8).size +
+                8 + v.iccid.toByteArray(Charsets.UTF_8).size +
+                v.imsi.toByteArray(Charsets.UTF_8).size +
+                v.mcc.toByteArray(Charsets.UTF_8).size +
+                v.mnc.toByteArray(Charsets.UTF_8).size)
         b.put(OP_SIM.toByte())
         b.put(v.slot.toByte())
         b.put(v.simState.toByte())
         b.put(v.signalLevel.toByte())
         b.putStr(v.carrier)
         b.putStr(v.number)
+        b.putStr(v.iccid)
+        b.putStr(v.imsi)
+        b.putStr(v.mcc)
+        b.putStr(v.mnc)
         return b.done()
     }
 
@@ -219,8 +264,14 @@ object ShareMsg {
         return b.done()
     }
 
-    fun encodeSync(v: Sync): ByteArray = alloc(3).put(OP_SYNC.toByte())
-        .putShort(v.reqId.toShort()).done()
+    fun encodeSync(v: Sync): ByteArray = alloc(3).put(OP_SYNC.toByte()).done()
+
+    /** 投屏控制帧没有载荷，序号与 op 各一字节：够用来在日志里对上，也不占带宽。 */
+    fun encodeCast(op: Int, seq: Int): ByteArray =
+        alloc(3).put(op.toByte()).put((seq and 0xFF).toByte()).done()
+
+    fun castSeqOf(payload: ByteArray): Int =
+        if (payload.size >= 2) payload[1].toInt() and 0xFF else 0
 
     fun encodeResult(v: Result): ByteArray {
         val b = alloc(5 + 2 + v.err.toByteArray(Charsets.UTF_8).size)
@@ -236,12 +287,23 @@ object ShareMsg {
 
     fun decodeSim(payload: ByteArray): SimState {
         val b = wrap(payload)
+        val slot = b.get().toInt() and 0xFF
+        val simState = b.get().toInt() and 0xFF
+        val signalLevel = b.get().toInt() and 0xFF
+        val carrier = b.getStr()
+        val number = b.getStr()
+        // 卡身份是后加的：老版本帧解到这里已经没有剩余字节，缺省当未知
+        fun optStr() = if (b.remaining() > 0) b.getStr() else ""
         return SimState(
-            slot = b.get().toInt() and 0xFF,
-            simState = b.get().toInt() and 0xFF,
-            signalLevel = b.get().toInt() and 0xFF,
-            carrier = b.getStr(),
-            number = b.getStr(),
+            slot = slot,
+            simState = simState,
+            signalLevel = signalLevel,
+            carrier = carrier,
+            number = number,
+            iccid = optStr(),
+            imsi = optStr(),
+            mcc = optStr(),
+            mnc = optStr(),
         )
     }
 

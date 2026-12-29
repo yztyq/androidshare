@@ -1,6 +1,7 @@
 package com.androidshare.home.net
 
 import android.util.Log
+import com.androidshare.home.FileLog
 import java.io.BufferedReader
 import java.io.OutputStream
 import java.util.concurrent.LinkedBlockingQueue
@@ -31,7 +32,12 @@ object RootShell {
 
     /** 跑一条命令并拿回 stdout+stderr。失败/超时返回已读到的部分（可能为空串）。 */
     fun exec(cmd: String, timeoutSec: Long = 20): String = synchronized(lock) {
-        if (!ensure()) return ""
+        // 空串是"命令没跑起来"和"命令跑了但没输出"的公共结果，光看它无法区分。
+        // 以前就是这里静默：start-softap 返回空 → 上层当成成功 → 热点永远起不来还不报错。
+        if (!ensure()) {
+            FileLog.w(TAG, "root 会话不可用，命令没执行：$cmd")
+            return ""
+        }
         val w = stdin ?: return ""
         val p = proc ?: return ""
         return try {
@@ -42,9 +48,11 @@ object RootShell {
             w.flush()
             val sb = StringBuilder()
             val deadline = System.currentTimeMillis() + timeoutSec * 1000
+            var timedOut = false
             while (true) {
                 val left = deadline - System.currentTimeMillis()
                 if (left <= 0) {
+                    timedOut = true
                     Log.w(TAG, "命令超时：$cmd")
                     break
                 }
@@ -52,9 +60,12 @@ object RootShell {
                 if (line == MARK) break
                 sb.append(line).append('\n')
             }
+            if (timedOut) FileLog.w(TAG, "root 命令超时 ${timeoutSec}s：$cmd")
+            else if (sb.isBlank()) FileLog.w(TAG, "root 命令无输出：$cmd")
             sb.toString()
         } catch (t: Throwable) {
             Log.w(TAG, "写入失败，重建会话：${t.message}")
+            FileLog.w(TAG, "root 会话写入失败，重建：${t.message}")
             kill()
             ""
         }.also {

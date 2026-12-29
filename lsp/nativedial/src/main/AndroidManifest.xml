@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <application
+        android:allowBackup="false"
+        android:hasCode="true"
+        android:label="安卓互联 · 原生拨号">
+
+        <!-- LSPosed 模块声明 -->
+        <meta-data
+            android:name="xposedmodule"
+            android:value="true" />
+        <meta-data
+            android:name="xposeddescription"
+            android:value="让平板自带的拨号器与短信走安卓互联手机的卡" />
+        <meta-data
+            android:name="xposedminversion"
+            android:value="93" />
+        <!-- 作用域写进去，装上后 LSPosed 自动勾选，用户不必手动找 -->
+        <meta-data
+            android:name="xposedscope"
+            android:value="com.android.contacts;com.android.mms" />
+    </application>
+</manifest>

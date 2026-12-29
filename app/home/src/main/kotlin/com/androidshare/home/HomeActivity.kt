@@ -2,6 +2,7 @@ package com.androidshare.home
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.role.RoleManager
 import android.content.DialogInterface
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -26,18 +27,27 @@ import com.androidshare.ble.BlePair
 import com.androidshare.ble.BlePeer
 import com.androidshare.capture.PhoneTelephony
 import com.androidshare.capture.ScreenCaptureService
+import com.androidshare.home.net.NetRoute
 import com.androidshare.home.net.P2pClient
 import com.androidshare.home.net.P2pHostService
 import com.androidshare.home.net.SoftApClient
 import com.androidshare.home.net.SoftApHostService
 import com.androidshare.home.net.TunnelVpnService
+import com.androidshare.home.dialer.DialerActivity
+import com.androidshare.home.dialer.RoleSetup
+import com.androidshare.home.file.FileManagerActivity
+import com.androidshare.home.sms.SmsActivity
 import com.androidshare.pair.PairAgent
 import com.androidshare.pair.PairChannel
 import com.androidshare.pair.PairCrypto
 import com.androidshare.pair.PairStore
+import com.androidshare.home.telecom.CallBus
+import com.androidshare.home.telecom.ShareCalls
+import com.androidshare.home.telecom.ShareConnectionService
 import com.androidshare.recv.MirrorService
 import com.androidshare.recv.ReceiverActivity
 import com.androidshare.share.AppState
+import com.androidshare.share.ShareMsg
 import com.androidshare.transport.CshrFrame
 import java.net.Inet4Address
 import java.net.NetworkInterface
@@ -61,13 +71,10 @@ class HomeActivity : Activity() {
     private lateinit var dotNet: View
     private lateinit var subNet: TextView
 
-    private lateinit var iconCall: ImageView
-    private lateinit var dotCall: View
-    private lateinit var subCall: TextView
-
-    private lateinit var iconSms: ImageView
-    private lateinit var dotSms: View
-    private lateinit var subSms: TextView
+    /** 通话与短信合成一张「通信共享」卡：它们跑的是同一条通道、同一张远端 SIM。 */
+    private lateinit var iconComm: ImageView
+    private lateinit var dotComm: View
+    private lateinit var subComm: TextView
 
     private lateinit var iconCast: ImageView
     private lateinit var dotCast: View
@@ -85,6 +92,12 @@ class HomeActivity : Activity() {
     /** 二次连接的请示/许可：一律先问过对端，才允许开热点建通道。 */
     private val consent by lazy { ConsentRunner(ble, pairStore) }
 
+    /** 在后台收到的建连请求：回到前台再弹，避免"对方在问、这台界面没反应"。 */
+    private var pendingAsk: ConsentRunner.Ask? = null
+
+    /** 界面是否在前台可见（纯 framework Activity，没有 androidx lifecycle 可用）。 */
+    @Volatile private var resumed = false
+
     /** 一次只能有一个配对流程在跑：端口是独占的，两个 agent 会互相把 bind 抢掉。 */
     private var pairAgent: PairAgent? = null
     private var pairDialog: AlertDialog? = null
@@ -94,6 +107,15 @@ class HomeActivity : Activity() {
 
     /** 上一次由前台补起链路服务的时间，用来限频（对端没起时不至于每秒打一次）。 */
     private var linkTryAt = 0L
+
+    /**
+     * 对端在蓝牙里报过来的热点地址（平板侧）。
+     *
+     * 手机热点没有外网，Android 只给一条 10.x 的直连路由、不给默认路由，于是
+     * `NetRoute.defaultGateway` 在这种网上返回空，平板就永远不去连手机。这个地址
+     * 由对端在 GATT 特征里报出来，是"这张网能不能上网"之外的第二条来源，优先用它。
+     */
+    @Volatile private var peerIpFromBle = ""
 
     /**
      * 右列设备列表的当前状态指纹。
@@ -123,6 +145,7 @@ class HomeActivity : Activity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_home)
         settings = AppSettings(this)
+        CallBus.addListener(smsReporter)
 
         // 口令注入与 PSK 预热都在 ShareApp.onCreate 里做过了：那才是任何入口都绕不过的时机
 
@@ -137,13 +160,9 @@ class HomeActivity : Activity() {
         dotNet = findViewById(R.id.dot_net)
         subNet = findViewById(R.id.sub_net)
 
-        iconCall = findViewById(R.id.icon_call)
-        dotCall = findViewById(R.id.dot_call)
-        subCall = findViewById(R.id.sub_call)
-
-        iconSms = findViewById(R.id.icon_sms)
-        dotSms = findViewById(R.id.dot_sms)
-        subSms = findViewById(R.id.sub_sms)
+        iconComm = findViewById(R.id.icon_comm)
+        dotComm = findViewById(R.id.dot_comm)
+        subComm = findViewById(R.id.sub_comm)
 
         iconCast = findViewById(R.id.icon_cast)
         dotCast = findViewById(R.id.dot_cast)
@@ -162,23 +181,26 @@ class HomeActivity : Activity() {
         // 不该为了配对先把网络支起来。等用户点了「配对扫描」再开广播。
         ble.nameProvider = { DeviceInfo.model(this) }
         ble.idProvider = { pairStore.deviceId }
+        // 蓝牙这一路在红魔上 logcat 一行都读不到，只能靠文件日志看断在哪一步
+        ble.logSink = { FileLog.i("BlePair", it) }
         ble.ipProvider = { localIpv4() }
 
         findViewById<View>(R.id.card_cast).setOnClickListener { onCastClick() }
         findViewById<View>(R.id.card_net).setOnClickListener { onNetClick() }
-        findViewById<View>(R.id.card_call).setOnClickListener {
+        // 一张卡管两件事：通话与短信都在手机那张 SIM 上，界面分开反而要用户点两次。
+        // 平板点它进拨号盘（短信从拨号盘右上进），手机点它只把两项能力打开。
+        findViewById<View>(R.id.card_comm).setOnClickListener {
             ensureChannel {
                 AppState.callOn = true
-                if (AppState.callText.isNotEmpty()) toast(AppState.callText) else toast("通话共享已开启，平板可直接拨号")
+                AppState.smsOn = true
                 refresh()
+                if (Role.isPad(this)) openDialer()
+                else if (AppState.callText.isNotEmpty()) toast(AppState.callText)
+                else toast("通信共享已开启，平板可直接拨号、收发短信")
             }
         }
-        findViewById<View>(R.id.card_sms).setOnClickListener {
-            ensureChannel {
-                AppState.smsOn = true
-                if (AppState.smsText.isNotEmpty()) toast(AppState.smsText) else toast("短信共享已开启，短信会同步到平板")
-                refresh()
-            }
+        findViewById<View>(R.id.card_file).setOnClickListener {
+            FileManagerActivity.start(this)
         }
 
         ui.post(tick)
@@ -191,26 +213,192 @@ class HomeActivity : Activity() {
             intent.removeExtra(EXTRA_NET_AUTOSTART)
             ui.postDelayed({ onNetClick() }, 800)
         }
+
+        // 联调入口，冷启动/热启动都要接：见 handleLaunchExtras
+        handleLaunchExtras(intent)
+
+        // 手机端（提供方）：进门就起监听 7303，等平板连进来。
+        // 平板端是客户端，只连出去，绝不在本地监听同一件事。
+        if (Role.isPhone(this)) {
+            runCatching { LinkServerService.start(this) }
+                .onFailure { toast("监听启动失败：${it.message}") }
+        }
+    }
+
+    /**
+     * 联调用的 am start extra。singleTop 下第二次起会走 [onNewIntent]，
+     * 所以两个入口共用这一份，免得"第一次能拨、第二次没反应"。
+     */
+    /**
+     * 短信回执：手机侧把短信交给短信栈后回 OP_RESULT(op=0x14)，这里提示一下。
+     * App 内还没有会话界面，先用 toast 兜住；拨号另有 ShareConnectionService 自己处理回执。
+     */
+    private val smsReporter = object : CallBus.Listener {
+        override fun onResult(reqId: Int, reqOp: Int, ok: Boolean, err: String) {
+            if (reqOp != ShareMsg.OP_SMS_SEND) return
+            ui.post { toast(if (ok) "短信已发出" else "短信发送失败：$err") }
+        }
+
+        /**
+         * 手机侧：平板点了投屏。
+         *
+         * 屏幕采集只能由"拿着这台手机的人"授权，所以这里必须把手机首页带到前台，
+         * 再走正常的 MediaProjection 弹窗。后台起 Activity 受系统限制，
+         * 起不来也只是"没反应"，不会崩。
+         */
+        override fun onCastRequest() {
+            if (!Role.isPhone(this@HomeActivity)) return
+            ui.post {
+                runCatching {
+                    startActivity(
+                        Intent(this@HomeActivity, HomeActivity::class.java)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                    )
+                }
+                toast("平板请求投屏，请同意录屏")
+                ui.postDelayed({ if (!AppState.casting) requestCapture() }, 700)
+            }
+        }
+
+        /** 平板侧：手机要发画面了，先把 7301 的监听端立起来，否则它连不进来。 */
+        override fun onCastOffer() {
+            if (!Role.isPad(this@HomeActivity)) return
+            ui.post {
+                if (!AppState.receiving) startReceiver(ui = true)
+                toast("手机开始投屏")
+            }
+        }
+
+        /** 对方停了投屏：这边对应的服务也要收，否则会一直挂着"正在接收/正在发送"。 */
+        override fun onCastStop() {
+            ui.post {
+                if (AppState.casting) {
+                    runCatching { startService(ScreenCaptureService.stopIntent(this@HomeActivity)) }
+                    AppState.casting = false
+                }
+                if (AppState.receiving) {
+                    runCatching { stopService(MirrorService.stopIntent(this@HomeActivity)) }
+                    AppState.receiving = false
+                    AppState.mirroring = false
+                }
+            }
+        }
+    }
+
+    private fun handleLaunchExtras(intent: Intent?) {
+        intent ?: return
+
+        // 平板请求投屏（CastAgent 拉起的）：直接走录屏授权，不必用户再点一次卡片
+        if (intent.getBooleanExtra(EXTRA_CAST_REQ, false)) {
+            intent.removeExtra(EXTRA_CAST_REQ)
+            FileLog.i(TAG, "收到投屏请求标记，准备申请录屏授权")
+            ui.postDelayed({ if (!AppState.casting) requestCapture() }, 500)
+        }
+
+        // am start --ei as_listen 7303：本端当监听端（联调用，正常由角色自动决定）
+        if (intent.hasExtra("as_listen")) {
+            val p = intent.getIntExtra("as_listen", AppSettings.CHANNEL_PORT)
+            intent.removeExtra("as_listen")
+            ui.postDelayed({
+                LinkServerService.start(this, p)
+                toast("正在监听 $p")
+            }, 500)
+        }
+
+        // am start --es as_sms 10086 --es as_sms_body 内容：交给手机侧真实发一条短信
+        intent.getStringExtra("as_sms")?.let { num ->
+            val body = intent.getStringExtra("as_sms_body").orEmpty().ifEmpty { "安卓互联测试短信" }
+            intent.removeExtra("as_sms")
+            intent.removeExtra("as_sms_body")
+            ui.postDelayed({
+                val req = CallBus.nextReqId()
+                val ok = CallBus.sendBusiness(
+                    ShareMsg.encodeSmsSend(ShareMsg.SmsSend(req, 0, num, body)),
+                )
+                toast(if (ok) "已交给手机发送（reqId=$req）" else "通道未连接，短信没发出")
+            }, 600)
+        }
+
+        // am start --es as_link 192.168.49.1 --ei as_port 7303：按给定地址起通信共享链路
+        intent.getStringExtra("as_link")?.let { h ->
+            val p = intent.getIntExtra("as_port", AppSettings.CHANNEL_PORT)
+            intent.removeExtra("as_link")
+            intent.removeExtra("as_port")
+            ui.postDelayed({
+                startForegroundService(LinkService.startIntent(this, h, p))
+                toast("正在连 $h:$p")
+            }, 600)
+        }
+
+        // am start --ez as_hangup true：挂掉当前这通（走本机挂断，会发 OP_HANGUP）
+        if (intent.hasExtra("as_hangup")) {
+            intent.removeExtra("as_hangup")
+            ui.postDelayed({
+                val ok = ShareConnectionService.hangupCurrent()
+                toast(if (ok) "已挂断" else "当前没有通话")
+            }, 500)
+        }
+
+        // am start --es as_rdial 10086：绕过 Telecom，直接把 OP_DIAL 发给手机。
+        // ColorOS 的 TelecomManager 会把指定账号的 placeCall 改投回真实 SIM 账号，
+        // 所以「拿自带拨号器走 PhoneAccount」这条路在真机上不成立；先用这条入口
+        // 确认手机侧执行端（RemoteDialer）是好的，界面注入再单独做。
+        intent.getStringExtra("as_rdial")?.let { num ->
+            intent.removeExtra("as_rdial")
+            ui.postDelayed({
+                val req = CallBus.nextReqId()
+                val ok = CallBus.sendBusiness(ShareMsg.encodeDial(ShareMsg.Dial(req, 0, num)))
+                toast(if (ok) "已交手机拨号 $num（reqId=$req）" else "通道未连接，拨号没发出")
+            }, 600)
+        }
+
+        // am start --es as_dial 10000：直接用安卓互联账号拨出
+        // 联调入口跳过配对校验，通道是否真的通由日志判断（业务路径仍走 ensureChannel）。
+        intent.getStringExtra("as_dial")?.let { num ->
+            intent.removeExtra("as_dial")
+            ui.postDelayed({
+                val ok = ShareCalls.place(this, num)
+                toast(if (ok) "正在经安卓互联拨号 $num" else "拨号失败：电话账号未就绪")
+            }, 800)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        // 热启动（singleTop，Activity 已在栈顶）只会走这里，onCreate 不再跑。
+        handleLaunchExtras(intent)
     }
 
     override fun onResume() {
         super.onResume()
+        resumed = true
         refresh()
         // 已配对就待命：对端点「建立连接」时要能立刻问到我。
         // 不待命的话，对端只能看到「对端未响应」，用户会以为功能坏了。
         if (pairStore.isPaired && !consent.isServing) {
             consent.startServing { ask -> showConsentAsk(ask) }
         }
+        // 在后台时收到的建连请求先攒着，回到前台立刻补弹，别让它超时作废
+        pendingAsk?.let {
+            pendingAsk = null
+            showConsentAsk(it)
+        }
     }
 
     override fun onPause() {
         super.onPause()
-        // 授权框得点在首页上才算数，Activity 看不见时就不占着广播了
-        consent.stopServing()
+        resumed = false
+        // **不再在这里收待命**。以前一失去前台就 stopServing，而恢复待命只发生在
+        // onResume —— 于是"首页被下拉通知栏盖一下 / 用户切到别的 App 一下"之后，
+        // 这台设备在蓝牙上就永久不可寻址了：对端点「建立连接」只会扫到广告、
+        // 连上去发现 svc=false（实测手机日志 rpm 记录的正是这个）。
+        // 待命保留在后台的代价只是几条广播包；弹框则改成回到前台再弹（见 onResume）。
     }
 
     override fun onDestroy() {
         ui.removeCallbacks(tick)
+        CallBus.removeListener(smsReporter)
         consent.stopServing()
         // 配对通道不能留在后台：它占着蓝牙收发，Activity 走了就该收
         pairAgent?.cancel()
@@ -248,32 +436,37 @@ class HomeActivity : Activity() {
 
         // 「想连但还没连上」时由前台补一脚：从后台服务里再去起另一个前台服务，
         // Android 12+ 会按"后台启动"拒掉——手机一锁屏就复现，表现成点了没反应。
-        // Activity 可见时启动是允许的，所以在这里兜。5 秒一次，对端迟迟不来也不至于打转。
-        // 地址优先用服务刚学到的 ARP 值，没有就退回上次连过的地址（同一台平板重连时不变）。
-        val reachable = AppState.peerIp.ifBlank { settings.host }
-        // 只有手机（发送端）往外连；平板是接收端，它一主动连就会连到自己头上。
-        // 地址为空也照样起：服务自己会站住等 ARP 把地址等出来（以前这里要求地址非空，
-        // 地址没学到时按钮点了就完全没动作）。
-        if (settings.isSender && settings.wantChannel && !AppState.connected && !AppState.casting) {
-            val now = System.currentTimeMillis()
-            if (now - linkTryAt > 8000) {
+        // Activity 可见时启动是允许的，所以在这里兜。8 秒一次，对端迟迟不来也不至于打转。
+        //
+        // 两个角色各自只补自己该做的事，绝不互相代劳：
+        //  - 手机：只保证 7303 监听在跑，不主动出连（出连会和平板的连接撞方向）；
+        //  - 平板：只保证热点接入 + 拿网关去连手机 7303。
+        val now = System.currentTimeMillis()
+        if (now - linkTryAt > 8000) {
+            if (settings.isSender && settings.wantChannel && !AppState.connected && !AppState.casting) {
                 linkTryAt = now
-                runCatching {
-                    startForegroundService(LinkService.startIntent(this, reachable, settings.port))
-                }.onFailure { Log.w(TAG, "前台补起链路失败：${it.message}") }
+                runCatching { LinkServerService.start(this, settings.channelPort) }
+                    .onFailure { Log.w(TAG, "补起 7303 监听失败：${it.message}") }
             }
-        }
-
-        // 平板侧的对称兜底：热点看护在通道通了之后会自己退场（省一个前台服务和一条线程），
-        // 真断了（AppState 回到未连接）就在前台把它重新拉起来，否则热点掉了没人管。
-        if (!settings.isSender && settings.wantChannel && !AppState.connected && !AppState.apUp) {
-            val now = System.currentTimeMillis()
-            if (now - linkTryAt > 8000) {
+            if (!settings.isSender && settings.wantChannel && !AppState.connected) {
                 linkTryAt = now
+                // 不再用 AppState.apUp 当门闩：那个标志只在"我起过服务"时置真，服务被系统
+                // 杀掉、或者热点被系统按空闲策略关掉之后它还是 true，于是这里一路跳过，
+                // 热点永远不重建（实测红魔上就退化成"只有 7303 在听、wlan2 不存在"）。
+                // 服务本身是幂等的，重复 start 只是再调一次 onStartCommand。
                 runCatching {
                     startForegroundService(Intent(this, SoftApClient::class.java))
                     AppState.apUp = true
                 }.onFailure { Log.w(TAG, "前台补起热点看护失败：${it.message}") }
+                // 默认网关就是手机的热点地址；还没接上热点时它是空的，等下一轮。
+                // 软 AP 网络没有默认路由（Android 判定无外网就不给 default route），
+                // 所以蓝牙里报过来的地址要优先。
+                val gw = peerIpFromBle.ifBlank { NetRoute.defaultGateway(this).orEmpty() }
+                if (gw.isNotBlank()) {
+                    runCatching {
+                        startForegroundService(LinkService.startIntent(this, gw, settings.channelPort))
+                    }.onFailure { Log.w(TAG, "前台补起链路失败：${it.message}") }
+                }
             }
         }
         // 同样只在内容变化时才写：setText 每次都会触发一次 layout pass，
@@ -296,7 +489,7 @@ class HomeActivity : Activity() {
         }
         setFeature(iconNet, dotNet, subNet, netOn, netText)
 
-        // 通话/短信"能不能用"从哪看，取决本机角色：
+        // 通信共享（通话 + 短信）"能不能用"从哪看，取决本机角色：
         //   发送端 = 拿我自己的 SIM 出去，看本机有没有 telephony；
         //   接收端 = 借用对方的 SIM，看对端 HELLO 声明的能力位。
         // 一律只看对端的话，手机明明插着卡却会显示"对方未声明语音能力"。
@@ -312,28 +505,23 @@ class HomeActivity : Activity() {
         // 通道通了只代表"这条能力可以用"，点亮要用户自己点开这张卡
         val voice = voiceCap && AppState.callOn
         val sms = smsCap && AppState.smsOn
+        val commOn = voice || sms
 
-        setFeature(
-            iconCall, dotCall, subCall, voice,
-            when {
-                voice && AppState.callText.isNotEmpty() -> AppState.callText
-                voice -> "已开启"
-                voiceCap -> "通道已就绪 · 点此开启"
-                on -> "对方未声明语音能力"
-                else -> "需先连上手机"
-            },
-        )
-
-        setFeature(
-            iconSms, dotSms, subSms, sms,
-            when {
-                sms && AppState.smsText.isNotEmpty() -> AppState.smsText.take(18)
-                sms -> "已开启"
-                smsCap -> "通道已就绪 · 点此开启"
-                on -> "对方未声明短信能力"
-                else -> "需先连上手机"
-            },
-        )
+        // 一张卡两种状态，叙述顺序按"用户最关心"排：正在通话 > 正有短信往来 >
+        // 可用未开 > 对端不支持 > 还没连。短信那条单独提示，否则"能打电话但短信没开"看不出来。
+        val commText = when {
+            voice && AppState.callText.isNotEmpty() -> AppState.callText
+            voice && AppState.smsText.isNotEmpty() -> AppState.smsText.take(18)
+            voice && sms -> "通话与短信均已开启"
+            voice -> "通话已开启 · 短信未开"
+            sms -> "短信已开启 · 通话未开"
+            voiceCap && smsCap -> "通道已就绪 · 点此开启"
+            voiceCap -> "仅语音可用 · 对端未声明短信能力"
+            smsCap -> "仅短信可用 · 对端未声明语音能力"
+            on -> "对方未声明语音与短信能力"
+            else -> "需先连上手机"
+        }
+        setFeature(iconComm, dotComm, subComm, commOn, commText)
 
         // 投屏：只有真的在收发画面才点亮。监听端开着、通道通了都只是"可以投"，不算开着。
         val castOn = AppState.casting || AppState.mirroring
@@ -453,13 +641,29 @@ class HomeActivity : Activity() {
         // 真换了网段也不要紧，服务学到 ARP 后 AppState.peerIp 优先于它。
 
         // 先问、后连：对方点了同意才开热点/连热点。
-        // 授权待命和配对广播共用同一个 GATT server，问之前先把自己的待命收掉，
-        // 否则对端一写进来就被"待命"那条吃掉，永远等不到应答。
+        // **这里不能收自己的待命**。以前在发起前调了 consent.stopServing()，理由是
+        // "待命和对端请求共用同一个 GATT server，会被待命那条吃掉"——但请求本身是靠
+        // peerId + nonce + HMAC 区分的，自己不会自问自答；反过来把待命一收，这台设备
+        // 在蓝牙上就不可寻址了。两端各自点过一次「建立连接」之后，就变成双方都收着
+        // 自己的 server 互相对着扫：手机连平板拿到 svc=false，平板转头去轮询一个
+        // 根本不存在热点（实测就是 AS-f8076f / AS-6840c5 / AS-ea64d4 轮着连、全 ENETUNREACH）。
+        // 所以发起时只**确保**自己在待命，绝不关闭。
         val who = d.peerName.ifBlank { "对端设备" }
-        consent.stopServing()
+        if (!consent.isServing) {
+            consent.startServing { ask -> showConsentAsk(ask) }
+            FileLog.i(TAG, "发起前重新挂起待命")
+        }
         toast("已向「$who」请求建立连接，等待对方确认")
-        Log.i(TAG, "向 $peerId 发起建连请求（蓝牙信令）")
-        consent.request(peerId) { outcome ->
+        FileLog.i(TAG, "向 $peerId（$who）发起建连请求（蓝牙信令）")
+        consent.request(
+            peerId,
+            onPeerIp = { ip ->
+                // 对端点头并报上它热点里的地址：这就是平板该连的 7303。
+                peerIpFromBle = ip
+                if (settings.host != ip) settings.host = ip
+                FileLog.i(TAG, "对端热点地址已记下：$ip")
+            },
+        ) { outcome ->
             when (outcome) {
                 ConsentRunner.Outcome.ACCEPTED -> {
                     toast("「$who」已同意，正在建通道")
@@ -474,6 +678,15 @@ class HomeActivity : Activity() {
 
                 ConsentRunner.Outcome.NO_PEER ->
                     toast("没扫到对端：请确认对方 App 开着并停在首页")
+
+                ConsentRunner.Outcome.STALE_KEY -> {
+                    // 对端认得这个 id，但用来验签的密钥已经作废——通常是对端重装/清过
+                    // 数据，deviceId 换了，本机这条记录就被落在旧 key 上。这条记录留着
+                    // 只会每次都失败，直接删掉并让用户重配，比反复"无响应"好。
+                    FileLog.w(TAG, "配对密钥已失效：$peerId（$who），删除本机记录等重配")
+                    pairStore.remove(peerId)
+                    toast("「$who」的配对已失效（对方重装过），请重新配对")
+                }
 
                 ConsentRunner.Outcome.TIMEOUT ->
                     toast("对端未响应：请确认对方 App 在前台")
@@ -494,6 +707,13 @@ class HomeActivity : Activity() {
      */
     private fun showConsentAsk(ask: ConsentRunner.Ask) {
         if (isFinishing) return
+        // 界面不在前台时不弹（弹了也看不见，用户回来时框已经超时了）：先攒着，
+        // onResume 里补弹。请求本身有 60s 生命期，攒太久就作废，这不影响对端重试。
+        if (!resumed) {
+            pendingAsk = ask
+            FileLog.i(TAG, "建连请求到达时界面不在前台，攒着等回来再弹")
+            return
+        }
         val name = ask.peerName.ifBlank { "对端设备" }
         AlertDialog.Builder(this)
             .setTitle("「$name」请求建立连接")
@@ -625,67 +845,53 @@ class HomeActivity : Activity() {
     }
 
     /**
-     * 建通道：一条通道 = 网段可达 + 一条 CSHR 连接，通话 / 短信 / 网络共享 / 投屏都跑在同一份上。
+     * 建通道：网段可达 + 一条 CSHR 连接，通话 / 短信 / 网络共享 / 投屏都跑在同一份上。
      *
-     * 手机侧（有 SIM 的那台）：开软 AP 当网关 → 从 ARP 拿到对方地址 → 主动连过去；
-     * 平板侧：接入那个热点 → 起来监听等手机连进来。
-     * 两边都不再需要手填 IP，地址要么来自 ARP，要么由对端主动连过来。
+     * 方向固定为**平板连手机**，两边各只跑一个角色：
+     *  - 手机（提供方）：开软 AP 当网关 + 监听 7303，等平板连进来；
+     *  - 平板（使用方）：接入那个热点 + 拿默认网关地址去连手机 7303。
+     * 以前两边都会"既监听又出连"，同一对设备上开着两个方向，两条链路抢同一个
+     * AppState，表现就是点一下卡住、状态来回跳。
      */
     private fun ensureChannel(then: (() -> Unit)? = null) {
         if (!requirePaired()) return
         val t0 = android.os.SystemClock.elapsedRealtime()
 
-        // 记下这份愿望：对端晚接入时由 SoftApHostService 自动补连
+        // 记下这份愿望：对端晚接入时由各自的看护服务自动补连
         settings.wantChannel = true
 
         if (settings.isSender) {
-            if (!AppState.apUp) {
-                startForegroundService(Intent(this, SoftApHostService::class.java))
-                AppState.apUp = true
-                Log.i("ASTime", "    startSoftApHost +${android.os.SystemClock.elapsedRealtime() - t0}ms")
-                toast("正在建通道：开热点 → 等对端接入")
-            }
-            connectWhenPeerArrives(then)
+            // 无条件拉起：软 AP 会被系统按空闲策略关掉，而 AppState.apUp 只在"我起过"时置真，
+            // 拿它当门闩就等于"热点没了也不重建"。服务自己幂等，重复 start 只是再走一遍 onStartCommand。
+            startForegroundService(Intent(this, SoftApHostService::class.java))
+            AppState.apUp = true
+            Log.i("ASTime", "    startSoftApHost +${android.os.SystemClock.elapsedRealtime() - t0}ms")
+            // 监听端必须常驻：平板一接进热点就会连过来。这里不等 ARP、也不主动出连。
+            runCatching { LinkServerService.start(this, settings.channelPort) }
+            toast("热点就绪后，平板会自动连上")
+            then?.invoke()
         } else {
-            if (!AppState.apUp) {
-                startForegroundService(Intent(this, SoftApClient::class.java))
-                AppState.apUp = true
-                Log.i("ASTime", "    startSoftApClient +${android.os.SystemClock.elapsedRealtime() - t0}ms")
-            }
-            // 平板侧要有个监听端：ReceiverActivity 就是那个 CshrServer
+            startForegroundService(Intent(this, SoftApClient::class.java))
+            AppState.apUp = true
+            Log.i("ASTime", "    startSoftApClient +${android.os.SystemClock.elapsedRealtime() - t0}ms")
+            // 平板侧要有个监听端：ReceiverActivity 就是那个 CshrServer（7301，收画面）
             if (!AppState.receiving) startReceiver(ui = false)
-            Log.i("ASTime", "    startReceiver +${android.os.SystemClock.elapsedRealtime() - t0}ms")
-            toast(if (AppState.connected) "通道已就绪" else "正在接入热点，等待手机连入")
+            // 已经接上热点时默认网关就是手机，立刻连一次；还没接上就交给 refresh() 兜
+            // 蓝牙报过来的地址优先：软 AP 网络没有默认路由，网关那条路会返回空。
+            val gw = peerIpFromBle.ifBlank { NetRoute.defaultGateway(this).orEmpty() }
+            if (gw.isNotBlank()) {
+                startForegroundService(LinkService.startIntent(this, gw, settings.channelPort))
+                Log.i("ASTime", "    linkTo($gw) +${android.os.SystemClock.elapsedRealtime() - t0}ms")
+            }
+            toast(if (AppState.connected) "通道已就绪" else "正在接入热点，接上后自动连手机")
             then?.invoke()
         }
     }
 
-    /**
-     * 手机侧：等 ARP 里出现对端再连。
-     *
-     * 连得太早一定失败——热点刚起来时对方还没拿到 IP。这里轮询 [AppState.peerIp]，
-     * 由 SoftApHostService 每轮看护时从 `ip neigh` 刷新，最多等 [PEER_WAIT_SEC] 秒。
-     */
-    private fun connectWhenPeerArrives(then: (() -> Unit)? = null, waited: Int = 0) {
-        // ARP 还没学到就先用上次连过的地址试一把：同一台平板重连时地址基本不变，
-        // 这样点了「建立连接」是立刻动，而不是干等一轮看护。
-        val ip = AppState.peerIp.ifBlank { settings.host }
-        if (ip.isNotEmpty()) {
-            startForegroundService(LinkService.startIntent(this, ip, settings.port))
-            // 旧的手填路径也跟着补上，投屏卡片还在用它
-            settings.host = ip
-            Log.i(TAG, "通道已建立 → $ip:${settings.port}")
-            toast("通道已建立 → $ip")
-            if (then != null) ui.postDelayed(then, 800)
-            return
-        }
-        if (waited >= PEER_WAIT_SEC) {
-            // 不算失败：愿望已经记在设置里，对端一接进热点就会自动连上
-            toast("热点已就绪，等对端接入后会自动连上")
-            return
-        }
-        ui.postDelayed({ connectWhenPeerArrives(then, waited + 1) }, 1000)
-    }
+    // 旧的 connectWhenPeerArrives（手机等 ARP 出现后主动去连平板）已删除：
+    // 方向统一成"平板连手机"之后它没有调用者了，留着只会有人再把它接回去。
+
+    // ------------------------------------------------------------ 投屏卡片
 
     // ------------------------------------------------------------ 投屏卡片
 
@@ -693,18 +899,31 @@ class HomeActivity : Activity() {
         if (AppState.casting) {
             startService(ScreenCaptureService.stopIntent(this))
             AppState.casting = false
+            // 告诉对端这轮结束了：不然平板那边窗口一直挂着"正在接收"
+            CallBus.sendBusiness(ShareMsg.encodeCast(ShareMsg.OP_CAST_STOP, castSeq()))
             toast("已停止发送")
+            return
+        }
+        // 只有"真的在收画面"才算停：receiving 只表示 7301 的监听端立着（建通道时就会起），
+        // 拿它判断会把用户第一次点投屏当成"停止接收"，点下去什么都发不出去。
+        if (AppState.mirroring) {
+            runCatching { stopService(MirrorService.stopIntent(this)) }
+            AppState.receiving = false
+            AppState.mirroring = false
+            CallBus.sendBusiness(ShareMsg.encodeCast(ShareMsg.OP_CAST_STOP, castSeq()))
+            toast("已停止接收")
             return
         }
         if (!requirePaired()) return
         // 出画面的方向固定是 手机 → 平板，与谁点这张卡片无关。
         if (settings.isSender) {
             // 热点必须同时起来，否则平板无处可连；采集自带重连，平板后接入也能自己连上
-            if (!AppState.apUp) {
-                startForegroundService(Intent(this, SoftApHostService::class.java))
-                AppState.apUp = true
-            }
+            startForegroundService(Intent(this, SoftApHostService::class.java))
+            AppState.apUp = true
             settings.wantChannel = true
+            // 先打招呼再要授权：反过来的话手机会先往 7301 发画面，而平板还没开始监听，
+            // 那一段画面就白发了（用户看到的就是"点了投屏没反应"）。
+            CallBus.sendBusiness(ShareMsg.encodeCast(ShareMsg.OP_CAST_OFFER, castSeq()))
             val host = settings.host.ifBlank { AppState.peerIp }
             if (host.isBlank()) {
                 // 第一次用、还没有对方地址：先把 ARP 等出来，地址一学到就由 refresh() 自动接上
@@ -716,14 +935,26 @@ class HomeActivity : Activity() {
             settings.host = host
             requestCapture()
         } else {
+            // 平板侧：先把本地的接收端立起来（CshrServer 7301），再请手机开始采集。
+            // 只做后半句的话，手机上根本没人去要录屏授权，什么都不会发生。
             startReceiver()
+            val ok = CallBus.sendBusiness(ShareMsg.encodeCast(ShareMsg.OP_CAST_REQ, castSeq()))
+            toast(if (ok) "已请手机开始投屏" else "通道未连接，投屏请求没发出")
         }
     }
+
+    /** 投屏控制帧的序号：只用来在日志里对上是哪一次，不参与重传，取时间低 8 位够用。 */
+    private fun castSeq(): Int = (System.currentTimeMillis() and 0xFF).toInt()
 
     private fun requestCapture() {
         // 地址不再靠手抄：配对之后由 ARP / 对端接入自动填进 settings.host，
         // 万一还没有就先建通道，连上后再点一次投屏即可。
         val host = settings.host.ifBlank { AppState.peerIp }
+        FileLog.i(
+            TAG,
+            "申请采集：host=${host.ifBlank { "(空)" }} casting=${AppState.casting} " +
+                "权限完整=${permsGranted()}",
+        )
         if (host.isBlank()) {
             pendingCast = true
             toast("热点正在开启，对端接入后自动开始投屏")
@@ -733,11 +964,12 @@ class HomeActivity : Activity() {
         settings.host = host
         // 通信共享的权限先要一遍，被拒也照样能投屏，只是对应功能降级
         if (!permsGranted()) {
-            if (!permAsked) {
-                permAsked = true
-                @Suppress("DEPRECATION")
-                requestPermissions(PhoneTelephony.PERMISSIONS, REQ_PERMS)
-            }
+            // 以前这里被 permAsked 门闩锁死：只要问过一次（哪怕用户点了同意），
+            // 之后再走到这儿就什么都不做、连日志都没有，表现就是"平板点投屏，
+            // 手机一点反应都没有"。改成每次都问，用户拒两次由系统自己压住。
+            permAsked = true
+            @Suppress("DEPRECATION")
+            requestPermissions(PhoneTelephony.PERMISSIONS, REQ_PERMS)
             return
         }
         goCapture()
@@ -768,6 +1000,7 @@ class HomeActivity : Activity() {
     }
 
     private fun goCapture() {
+        FileLog.i(TAG, "弹录屏授权框")
         val mpm = getSystemService(MediaProjectionManager::class.java)
         @Suppress("DEPRECATION")
         startActivityForResult(mpm.createScreenCaptureIntent(), REQ_CAPTURE)
@@ -776,6 +1009,23 @@ class HomeActivity : Activity() {
     @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == RoleSetup.REQ_DIALER) {
+            // 无论用户点同意还是拒绝，都进拨号盘：拒绝时走的是"回退版"界面（能拨、能挂断）
+            toast(
+                if (RoleSetup.held(this, RoleManager.ROLE_DIALER)) "已设为默认电话应用"
+                else "没设为默认电话应用，先按应用内拨号盘使用",
+            )
+            DialerActivity.start(this)
+            return
+        }
+        if (requestCode == RoleSetup.REQ_SMS) {
+            toast(
+                if (RoleSetup.held(this, RoleManager.ROLE_SMS)) "已设为默认短信应用"
+                else "没设为默认短信应用，先按应用内短信使用",
+            )
+            SmsActivity.start(this)
+            return
+        }
         if (requestCode == REQ_VPN) {
             if (resultCode == RESULT_OK) startTunnel()
             else toast("没给 VPN 授权，网络共享用不了")
@@ -783,6 +1033,7 @@ class HomeActivity : Activity() {
         }
         if (requestCode != REQ_CAPTURE) return
         if (resultCode != RESULT_OK || data == null) {
+            FileLog.w(TAG, "录屏授权被拒/取消 resultCode=$resultCode")
             toast("已取消投屏授权")
             return
         }
@@ -794,6 +1045,7 @@ class HomeActivity : Activity() {
         // 投屏通话短信就跟着断——现在不用让位了，两条并行。
         startService(intent)
         AppState.casting = true
+        FileLog.i(TAG, "录屏授权通过，起采集服务 → ${settings.host}:${settings.port}")
         toast("开始投屏到 ${settings.host}:${settings.port}")
         Log.i(TAG, "起采集服务 → ${settings.host}:${settings.port}")
     }
@@ -801,7 +1053,8 @@ class HomeActivity : Activity() {
     private fun startReceiver(ui: Boolean = true) {
         // 接收端也得先把网段接上：没有这条通路，手机那边连不进来。
         // 放在这里而不是只在 ensureChannel 里，是因为投屏卡片直接就能走到这一步。
-        if (!settings.isSender && !AppState.apUp) {
+        // 同样不吃 apUp 门闩：热点掉了就是掉了，服务幂等，再拉一次即可。
+        if (!settings.isSender) {
             startForegroundService(Intent(this, SoftApClient::class.java))
             AppState.apUp = true
         }
@@ -842,6 +1095,39 @@ class HomeActivity : Activity() {
         startForegroundService(Intent(this, TunnelVpnService::class.java))
         toast("网络共享已开启")
         Log.i(TAG, "起隧道服务")
+    }
+
+    // ------------------------------------------------------------ 自带界面（平板）
+
+    /**
+     * 点「通话共享」：先把默认电话角色要来，再进拨号盘。
+     *
+     * 角色拿到了，系统才会把通话交给我们的 InCallService（通话界面也归我们画）；
+     * 用户拒绝也不要紧，应用内拨号盘 + 回退版界面照样能拨、能挂。
+     */
+    private fun openDialer() {
+        if (RoleSetup.held(this, RoleManager.ROLE_DIALER)) {
+            DialerActivity.start(this)
+            return
+        }
+        if (RoleSetup.request(this, RoleManager.ROLE_DIALER, RoleSetup.REQ_DIALER)) {
+            toast("请把「安卓互联」设为默认电话应用")
+            return
+        }
+        DialerActivity.start(this)
+    }
+
+    /** 点「短信共享」：同理，先要默认短信角色，再进会话列表。 */
+    private fun openSms() {
+        if (RoleSetup.held(this, RoleManager.ROLE_SMS)) {
+            SmsActivity.start(this)
+            return
+        }
+        if (RoleSetup.request(this, RoleManager.ROLE_SMS, RoleSetup.REQ_SMS)) {
+            toast("请把「安卓互联」设为默认短信应用")
+            return
+        }
+        SmsActivity.start(this)
     }
 
     // ------------------------------------------------------------ 配对
@@ -921,7 +1207,10 @@ class HomeActivity : Activity() {
             return
         }
         // 广播和授权待命共用一个 GATT server，开配对广播前先让位
-        consent.stopServing()
+        // ——这条"让位"就是「发过去对方没反应」的根因：stopServing 会把授权通道
+        // 一并撤掉，之后对端发来的 CONSENT_REQ 没人接。改成先把待命补回来再开配对通道，
+        // 两条通道在 BlePair 里按报文 type 分开路由，不再互相顶掉。
+        consent.startServing { ask -> showConsentAsk(ask) }
         openHostChannel()
     }
 
@@ -1182,19 +1471,12 @@ class HomeActivity : Activity() {
 
     /** 本机在 Wi-Fi 上的地址；给蓝牙特征读走的现值。 */
     private fun localIpv4(): String {
-        try {
-            for (n in NetworkInterface.getNetworkInterfaces()) {
-                val name = n.name ?: continue
-                if (!n.isUp || n.isLoopback) continue
-                if (!name.startsWith("wlan")) continue
-                for (a in n.inetAddresses) {
-                    if (a is Inet4Address && !a.isLoopbackAddress) {
-                        return a.hostAddress ?: ""
-                    }
-                }
-            }
-        } catch (_: Exception) {
-        }
+        // 只报热点（软 AP）的地址。红魔上 wlan0 是上游 Wi-Fi（家里路由 192.168.3.x）、
+        // wlan2 才是热点（10.94.52.155）；退到"第一个 wlan 接口"就会把 wlan0 报给
+        // 对端，平板拿着一个它根本不在的网段去连，永远 ENETUNREACH。
+        // 热点还没起来时**宁可返回空**：对端会重试读取，等热点就绪再拿到真地址。
+        val ap = AppState.apIp
+        if (ap.matches(Regex("^\\d{1,3}(\\.\\d{1,3}){3}$"))) return ap
         return ""
     }
 
@@ -1275,7 +1557,6 @@ class HomeActivity : Activity() {
         private const val SCAN_MS = 6000L
 
         /** 手机侧等对端接进热点、ARP 里出现地址的上限。 */
-        private const val PEER_WAIT_SEC = 25
 
         private val BT_PERMS = arrayOf(
             android.Manifest.permission.BLUETOOTH_SCAN,
@@ -1285,6 +1566,12 @@ class HomeActivity : Activity() {
 
         /** 联调入口：am start --ez netAutoStart true 直接拉起网络共享，省掉人工点卡片。 */
         const val EXTRA_NET_AUTOSTART = "netAutoStart"
+
+        /**
+         * 平板点了投屏：由 [com.androidshare.home.cast.CastAgent] 拉起首页时带上的标记。
+         * 看到它就当场走录屏授权，用户不用再回首页点一次卡片。
+         */
+        const val EXTRA_CAST_REQ = "as_cast_req"
 
         /** 权限只问一次，跨 Activity 重建保留。 */
         private var permAsked = false

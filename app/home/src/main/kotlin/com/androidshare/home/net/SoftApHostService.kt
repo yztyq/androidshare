@@ -8,7 +8,8 @@ import android.content.Intent
 import android.os.IBinder
 import android.util.Log
 import com.androidshare.home.AppSettings
-import com.androidshare.home.LinkService
+import com.androidshare.home.FileLog
+import com.androidshare.home.Role
 import com.androidshare.net.sleepQuietly
 import com.androidshare.pair.PairStore
 import com.androidshare.share.AppState
@@ -45,6 +46,20 @@ class SoftApHostService : Service() {
     /** 当前实际生效的白名单目标，用来避免每轮看护都重写一遍规则。 */
     private var appliedMac: String = ""
 
+    /**
+     * 角色自校验：热点宿主只属于手机（提供方）。
+     *
+     * 平板这边以前也会被拉起这份服务（点"建通道"时无条件起），结果平板自己开热点、
+     * 又去连手机的热点，两条路同时在跑，状态互相覆盖。这里不符就退场。
+     */
+    override fun onCreate() {
+        super.onCreate()
+        if (!Role.isPhone(this)) {
+            FileLog.w(TAG, "本机是 PAD 角色，热点宿主不该在这里起，退场")
+            stopSelf()
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForeground(NOTIF_ID, buildNotification("正在开启热点"))
         val s = AppSettings(this)
@@ -66,12 +81,15 @@ class SoftApHostService : Service() {
 
     /** 确保热点在跑、IP 拿到、NAT 与白名单就位。返回本轮是否成功。 */
     private fun ensureApUp(s: AppSettings): Boolean {
-        // 热点名由配对的 pairKey 派生，换了活动设备就会变。老热点还在跑的时候不能
-        // 直接认领——平板是拿着**新名字**去找的，认领了老热点它永远找不到，界面就
-        // 一直停在"等待对方连接"。所以名字一变就先关掉，让下面重开。
+        // 热点名/口令按 30 分钟一场轮换（见 Pairing.AP_ROTATE_MS）：换了活动设备、
+        // 或者跨到了下一场，名字都会变。老热点还在跑的时候不能直接认领——平板是
+        // 拿着**新名字**去找的，认领了老热点它永远找不到，界面就一直在"等待对方连接"。
+        // 但正在通话/投屏时不能为了换个名字把对端踢下线：那正好是用户在用的时候。
+        // 所以"有人连着"就先沿用旧名字，等这一轮业务结束、看护循环再轮换。
         val want = ApIdentity.ssid(store)
-        if (s.apSsidInUse.isNotBlank() && s.apSsidInUse != want) {
-            Log.i(TAG, "热点名 ${s.apSsidInUse} → $want，重建热点")
+        val busy = AppState.connected || AppState.casting || AppState.mirroring
+        if (s.apSsidInUse.isNotBlank() && s.apSsidInUse != want && !busy) {
+            FileLog.i(TAG, "热点名 ${s.apSsidInUse} → $want，重建热点")
             sh("cmd wifi stop-softap")
             s.apSsidInUse = ""
             apIface = null
@@ -86,15 +104,28 @@ class SoftApHostService : Service() {
             // 后面的 ARP 学习永远不执行 —— 界面就一直卡在"等对端"。
             // 所以先认领现成的 AP 接口，认不出来才重新开。
             iface = adoptExistingAp()
-            if (iface != null) Log.i(TAG, "认领已有热点接口 $iface")
+            if (iface != null) FileLog.i(TAG, "认领已有热点接口 $iface")
         }
         if (iface == null) {
             if (!startAp(s)) return false
-            iface = waitForApIface(15000) ?: return false
+            val got = waitForApIface(15000)
+            if (got == null) {
+                FileLog.w(TAG, "start-softap 之后 15s 仍没拿到热点接口")
+                // 名字可能压根没被系统接受（比如旧版本带连字符的 SSID 会被
+                // `cmd wifi start-softap` 的 argparse 当成选项而失败）。不清掉它，
+                // 下一轮就会以为"热点已经是我要的这个名字"而跳过重建，永远起不来。
+                s.apSsidInUse = ""
+                return false
+            }
+            iface = got
         }
         apIface = iface
         waitForIp(iface, 15000)
-        val upstream = upstreamIface() ?: return false
+        val upstream = upstreamIface()
+        if (upstream == null) {
+            FileLog.w(TAG, "查不到上游接口（ip route get 8.8.8.8 为空）")
+            return false
+        }
         applyNat(iface, upstream)
         applyWhitelist(iface, s.clientMac)
 
@@ -102,12 +133,13 @@ class SoftApHostService : Service() {
         // 这里把它交出去，上层点「通话/短信/网络」时直接用它建链路。
         val peers = learnedPeers(iface)
         val apIp = firstIpv4(iface) ?: "?"
+        // 记下热点地址：蓝牙里要向对端报"连我哪个地址"，报 wlan0（上游 Wi-Fi）
+        // 是错的，对端根本到不了那个网段。
+        if (apIp != "?" && AppState.apIp != apIp) AppState.apIp = apIp
         val picked = peers.firstOrNull()
         if (picked != null) {
             if (AppState.peerIp != picked.first) {
-                Log.i(TAG, "对端地址 → ${picked.first}（${picked.second}）")
-                // 已经连着旧地址的链路换到新地址重连
-                LinkService.reconnect(this, picked.first, s.port)
+                FileLog.i(TAG, "对端地址 → ${picked.first}（${picked.second}）")
             }
             AppState.peerIp = picked.first
             // 地址也落进设置：App 进程重启后 AppState 就是空的，而投屏卡片、采集服务
@@ -115,20 +147,17 @@ class SoftApHostService : Service() {
             // "热点开着、平板连着，点投屏却提示等对端"。
             if (s.host != picked.first) s.host = picked.first
 
-            // 用户点过卡片就一直算"想连"：对端晚一点接进来也照样能自动连上，
-            // 不用人回到首页再点一次。LinkService 自己会忽略重复启动。
-            if (s.wantChannel && !AppState.connected) {
-                runCatching {
-                    startForegroundService(LinkService.startIntent(this, picked.first, s.port))
-                }.onFailure { Log.w(TAG, "起链路服务失败：${it.message}") }
-            }
+            // 这里刻意**不**去起 LinkService 连对端。
+            // 通信共享的方向已经统一成"平板连手机的 7303"：平板一接进热点就会自己
+            // 拿网关地址连过来。热点宿主再主动出连一次，等于同一对设备上开两个方向，
+            // 两条链路抢同一个 AppState，表现就是点一下卡住、界面状态来回跳。
         } else if (AppState.peerIp.isNotEmpty()) {
             // ARP 条目过期（对方掉线）：保留旧值不主动清，避免抖动时链路来回重连
-            Log.i(TAG, "ARP 表暂无客户端，沿用上次地址 ${AppState.peerIp}")
+            FileLog.i(TAG, "ARP 表暂无客户端，沿用上次地址 ${AppState.peerIp}")
         }
 
         val who = appliedMac.ifEmpty { "等待客户端接入" }
-        Log.i(TAG, "热点就绪 ssid=${s.apSsidInUse} iface=$iface ip=$apIp 上游=$upstream 白名单=$who 对端=${AppState.peerIp.ifEmpty { "?" }}")
+        FileLog.i(TAG, "热点就绪 ssid=${s.apSsidInUse} iface=$iface ip=$apIp 上游=$upstream 白名单=$who 对端=${AppState.peerIp.ifEmpty { "?" }}")
         notify("热点已开 · ${s.apSsidInUse} · $apIp · $who")
         return true
     }
@@ -185,14 +214,64 @@ class SoftApHostService : Service() {
         // 先清掉上一次可能残留的热点，否则 start 会因为已经在跑而返回失败
         sh("cmd wifi stop-softap")
         if (!sleepQuietly(800)) return false
-        // 名字和口令都从 pairKey 派生：两端不传参也能算出同一个，配对成功即同步。
-        val ssid = ApIdentity.ssid(store)
-        val pwd = ApIdentity.passphrase(store, s.apPassphrase)
-        val out = sh("cmd wifi start-softap $ssid wpa2 $pwd -b 2")
-        Log.i(TAG, "start-softap $ssid -> $out")
-        val ok = !out.contains("Invalid args") && !out.contains("Exception")
-        if (ok) s.apSsidInUse = ssid
+        // 名字和口令按本场次从 pairKey 派生：两端不传参也能算出同一个，配对成功即同步。
+        val sess = ApIdentity.session()
+        val ssid = ApIdentity.ssid(store, sess)
+        val pwd = ApIdentity.passphrase(store, s.apPassphrase, sess)
+        // **这条必须用独立的一次性 su**，不能走 RootShell 的常驻会话：
+        // 实测常驻会话里跑 `cmd wifi start-softap` 只会拿回空串、热点压根不起来
+        // （同一句话在 adb 的 `su -c` 里立刻成功），而空串又被上层当成"已成功"，
+        // 于是界面上永远"等待对方连接"、看护循环也认为不必重建。
+        // 起热点是一次性动作，不是每轮看护都做，多 fork 一次 su 的代价可以接受。
+        val out = suOnce("cmd wifi start-softap $ssid wpa2 $pwd -b 2", 25)
+        val brief = out.replace("\n", " ").replace("\r", " ").trim().take(200)
+        // 顺便把 root 身份与 SELinux 上下文记下来：`cmd wifi` 回 "Permission denied" 时，
+        // 到底是 su 被 Magisk 拒了，还是 su 拿到了 root 但 binder 被 SELinux 拒，全靠这一行区分。
+        val who = suOnce("id -u; id -Z; getenforce", 8).replace("\n", " ").trim().take(120)
+        FileLog.i(TAG, "start-softap $ssid(场次 $sess) -> ${out.length}B [$brief] ; root=[$who]")
+        val ok = brief.isNotEmpty() && !out.contains("Invalid args") && !out.contains("Exception")
+        if (ok) s.apSsidInUse = ssid else s.apSsidInUse = ""
         return ok
+    }
+
+    /**
+     * 用一次性 `su -c` 跑一条命令，拿回 stdout+stderr。
+     *
+     * 与 [RootShell] 的分工：看护循环里那些幂等的小命令走常驻会话（避免每十几秒
+     * fork 一个 ART 虚拟机把整机拖死）；起热点这种"一次成败"的关键动作走这里，
+     * 因为它在常驻会话里实测不生效。
+     */
+    private fun suOnce(cmd: String, timeoutSec: Long): String {
+        // 不能写死 /system/bin/su：红魔这台根本没有这个路径（实测
+        // `Cannot run program "/system/bin/su": error=2`），它的 su 在
+        // /debug_ramdisk/su，靠 PATH 也能找到。逐个试，第一个能起来的算数。
+        for (bin in SU_PATHS) {
+            var p: Process? = null
+            try {
+                p = ProcessBuilder(bin, "-c", cmd)
+                    .redirectErrorStream(true)
+                    .start()
+                val sb = StringBuilder()
+                val reader = Thread {
+                    runCatching {
+                        p!!.inputStream.bufferedReader().forEachLine { sb.append(it).append('\n') }
+                    }
+                }
+                reader.isDaemon = true
+                reader.start()
+                val done = p.waitFor(timeoutSec, TimeUnit.SECONDS)
+                if (!done) {
+                    p.destroy()
+                    FileLog.w(TAG, "su -c 超时 ${timeoutSec}s（$bin）：$cmd")
+                }
+                reader.join(1500)
+                return sb.toString()
+            } catch (t: Throwable) {
+                runCatching { p?.destroy() }
+                if (bin == SU_PATHS.last()) FileLog.w(TAG, "su -c 失败（$bin）：${t.message}")
+            }
+        }
+        return ""
     }
 
     /** 热点接口名不固定（这台是 wlan2），按 ip link 里 UP 而 wlan0 之外的 wlan 找。 */
@@ -244,7 +323,7 @@ class SoftApHostService : Service() {
                 clearWhitelist(iface)
                 appliedMac = ""
             }
-            Log.i(TAG, "还没有客户端连上来，暂不限制")
+            FileLog.i(TAG, "还没有客户端连上来，暂不限制")
             return
         }
         if (target == appliedMac && whitelistPresent(iface)) return
@@ -256,7 +335,7 @@ class SoftApHostService : Service() {
         appliedMac = target
         whitelistApplied = true
         val how = if (mac.isBlank()) "自动信任首个客户端" else "按配置"
-        Log.i(TAG, "白名单已生效：$target（$how），其余 $iface 流量丢弃")
+        FileLog.i(TAG, "白名单已生效：$target（$how），其余 $iface 流量丢弃")
     }
 
     /** ARP 表里当前连着热点的客户端 MAC。 */
@@ -328,7 +407,7 @@ class SoftApHostService : Service() {
     private fun sh(cmd: String): String = try {
         RootShell.exec(cmd, SHELL_TIMEOUT_SEC).trim()
     } catch (t: Throwable) {
-        Log.w(TAG, "shell 失败: ${t.message}")
+        FileLog.w(TAG, "shell 失败: ${t.message}")
         ""
     }
 
@@ -379,5 +458,8 @@ class SoftApHostService : Service() {
 
         /** 单条 root 命令的上限，防止 su 卡住把看护线程挂死。 */
         private const val SHELL_TIMEOUT_SEC = 20L
+
+        /** su 的候选路径：不同 ROM 放的位置完全不同，写死一个必然在某台机器上失败。 */
+        private val SU_PATHS = listOf("su", "/debug_ramdisk/su", "/system/xbin/su", "/sbin/su", "/system/bin/su")
     }
 }

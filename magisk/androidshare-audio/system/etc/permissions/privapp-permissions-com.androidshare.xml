@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  只给安卓互联放行通话音频相关的 signature 级权限。
+  列在这里的每一项，都必须在 APK 的 AndroidManifest 里真的声明过；
+  反过来 APK 请求了 signature|privileged 权限却不在白名单，系统开机时会把整包拒掉，
+  Android 16 上甚至会直接让 system_server 崩掉（红魔 2026-12-29 就崩在这里，
+  缺的是 REGISTER_SIM_SUBSCRIPTION / MODIFY_PHONE_STATE，连崩 4 次后 Magisk 还进了
+  safe mode 把全部模块禁用，表现为「开机卡动画 + 应用整个不装」）。
+  AOSP 的检查是「APK 请求了 sig|priv 权限 → 必须在列表里」，所以宁可列全。
+-->
+<permissions>
+    <privapp-permissions package="com.androidshare">
+        <!-- 采集通话下行（对方的声音） -->
+        <permission name="android.permission.CAPTURE_AUDIO_OUTPUT" />
+        <permission name="android.permission.CAPTURE_VOICE_COMMUNICATION_OUTPUT" />
+        <!-- 通话中的音频路由控制（免提/听筒切换） -->
+        <permission name="android.permission.MODIFY_AUDIO_ROUTING" />
+        <!-- 手机侧真实 Telephony：改话务状态、注册虚拟 SIM 订阅 -->
+        <permission name="android.permission.MODIFY_PHONE_STATE" />
+        <permission name="android.permission.REGISTER_SIM_SUBSCRIPTION" />
+        <!--
+          文件互传：平板要从手机拉文件、也要把安装包推回来。
+          没有这一条，手机侧只能看到 /sdcard 下面的公共目录零散几项，
+          Download 与 Android/data 里都读不到，界面上就是"目录是空的"。
+        -->
+        <permission name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+    </privapp-permissions>
+</permissions>

@@ -30,10 +30,10 @@ import java.util.concurrent.Executor
  * 另一个边界：这台手机是单卡（`product:CN_P875A02`），双卡槽的遍历代码写了但
  * 没有真机验证，`slot` 字段目前恒为 0。
  */
-class PhoneTelephony(
-    private val ctx: Context,
-    private val sink: (Int, ByteArray) -> Boolean,
-    private val log: (String) -> Unit = { Log.i(TAG, it) },
+class PhoneTelephony private constructor(
+    private var ctx: Context,
+    private var sink: (Int, ByteArray) -> Boolean,
+    private var log: (String) -> Unit = { Log.i(TAG, it) },
 ) {
 
     private val main = Handler(Looper.getMainLooper())
@@ -63,25 +63,31 @@ class PhoneTelephony(
         lastSmsId = maxSmsId()
         log("短信基线 id=$lastSmsId")
 
-        watchCallState()
+        // 通话监听在进程内只注册这一次，之后一直挂着（见 stop 里的说明）。
+        if (modern == null && legacy == null) watchCallState()
         watchSms()
         log("通信共享已启动")
+    }
+
+    /**
+     * 对端刚连上时主动推一遍 SIM 与信号。
+     *
+     * 通道是后于本服务建起来的，启动那一次 push 发出去的时候还没人接，
+     * 所以每次新连接进来都要补推，否则对端界面一直是空的。
+     */
+    fun pushAll() {
+        if (!running) return
+        pushSim()
+        pushSignal()
     }
 
     fun stop() {
         if (!running) return
         running = false
 
-        legacy?.let { l ->
-            @Suppress("DEPRECATION")
-            tm?.listen(l, PhoneStateListener.LISTEN_NONE)
-        }
-        legacy = null
-
-        if (Build.VERSION.SDK_INT >= 31) {
-            modern?.let { runCatching { tm?.unregisterTelephonyCallback(it) } }
-        }
-        modern = null
+        // 通话状态回调故意不注销：它是进程内唯一的一份，注销了下次还得再注册，
+        // 反复建链/断链就会把注册次数堆上去，最后撞满 TelephonyRegistry 的上限
+        // 把进程打死。留着它，进程结束由系统回收。
 
         smsObserver?.let { runCatching { ctx.contentResolver.unregisterContentObserver(it) } }
         smsObserver = null
@@ -108,20 +114,104 @@ class PhoneTelephony(
             log("没有 READ_PHONE_STATE，SIM 状态读不到")
             return
         }
+        // 卡身份（ICCID/IMSI/MCC/MNC）普通 API 读不到，只能走 root；拿不到就用空串
+        val card = rootSimInfo()
         val carrier = runCatching { t.simOperatorName.ifBlank { t.networkOperatorName } }
             .getOrDefault("")
+            .ifBlank { card?.carrier ?: "" }
         // line1Number 要 READ_PHONE_NUMBERS 或 READ_SMS；读不到就算了，不是致命项
         val number = runCatching { t.line1Number ?: "" }.getOrDefault("")
+            .ifBlank { card?.number ?: "" }
         val v = ShareMsg.SimState(
-            slot = 0,
+            slot = card?.slot ?: 0,
             simState = runCatching { t.simState }.getOrDefault(0),
             signalLevel = signalLevel(),
             carrier = carrier ?: "",
             number = number,
+            iccid = card?.iccid ?: "",
+            imsi = card?.imsi ?: "",
+            mcc = card?.mcc ?: "",
+            mnc = card?.mnc ?: "",
         )
         emit(CshrFrame.RIL_IND, ShareMsg.encodeSim(v))
-        log("SIM：state=${v.simState} 运营商=${v.carrier} 本机号=${if (v.number.isBlank()) "(无)" else v.number} 信号=${v.signalLevel}")
+        // 号码 / 卡号一律打码：这里是日志，不是仓库，但仍不该出现明文
+        log("SIM：state=${v.simState} 运营商=${v.carrier} 号=${mask(v.number)}" +
+                " iccid=${mask(v.iccid)} imsi=${mask(v.imsi)}" +
+                " plmn=${v.mcc}${v.mnc} 信号=${v.signalLevel}")
     }
+
+    /** 卡身份在日志里只露头，够判断"有没有读到"即可。 */
+    private fun mask(s: String): String =
+        if (s.isBlank()) "(无)" else s.take(2) + "****"
+
+    /**
+     * 从 telephony provider 的 siminfo 表读当前卡的 ICCID / IMSI / MCC / MNC / 号码。
+     *
+     * 为什么必须 root：Android 10 起 `getSimSerialNumber()` / `getSubscriberId()`
+     * 对普通应用直接返回空，只有特权或 root 能拿到。OPPO 虚拟 modem 注册虚拟卡
+     * 要的正是这几项，所以这一步绕不开。
+     *
+     * 多行里只认真正在槽上的那条：没有实体槽的历史残留 `sim_id` / `port_index`
+     * 都是 -1，不能拿来当当前卡。
+     */
+    private fun rootSimInfo(): SimCard? {
+        val out = runCatching {
+            val p = ProcessBuilder("su", "-c",
+                "content query --uri content://telephony/siminfo")
+                .redirectErrorStream(true)
+                .start()
+            val text = p.inputStream.bufferedReader().use { it.readText() }
+            p.waitFor()
+            text
+        }.getOrElse {
+            log("读 siminfo 失败：$it")
+            return null
+        }
+        if (!out.contains("Row:")) {
+            log("读 siminfo 无结果（可能没给 su 授权）")
+            return null
+        }
+
+        fun parse(line: String): Map<String, String> =
+            line.substringAfter("Row:").trim()
+                .split(", ")
+                .mapNotNull { kv ->
+                    val i = kv.indexOf('=')
+                    if (i <= 0) null else kv.substring(0, i).trim() to kv.substring(i + 1).trim()
+                }
+                .toMap()
+
+        val rows = out.lineSequence()
+            .filter { it.startsWith("Row:") }
+            .map(::parse)
+            .toList()
+        val cur = rows.firstOrNull { (it["sim_id"]?.toIntOrNull() ?: -1) >= 0 }
+            ?: rows.firstOrNull { (it["port_index"]?.toIntOrNull() ?: -1) >= 0 }
+            ?: return null
+        return SimCard(
+            slot = (cur["port_index"]?.toIntOrNull() ?: 0).coerceAtLeast(0),
+            iccid = cur["icc_id"] ?: "",
+            imsi = cur["imsi"] ?: "",
+            mcc = cur["mcc_string"] ?: "",
+            mnc = cur["mnc_string"] ?: "",
+            number = cur["number"] ?: "",
+            // "没有服务"是 provider 给的占位，不能当运营商名
+            carrier = cur["carrier_name"].orEmpty()
+                .takeIf { it.isNotBlank() && it != "没有服务" }
+                ?: cur["display_name"].orEmpty(),
+        )
+    }
+
+    /** root 读出来的一张卡。 */
+    private data class SimCard(
+        val slot: Int,
+        val iccid: String,
+        val imsi: String,
+        val mcc: String,
+        val mnc: String,
+        val number: String,
+        val carrier: String,
+    )
 
     private fun pushSignal() {
         val level = signalLevel()
@@ -136,29 +226,33 @@ class PhoneTelephony(
     private fun watchCallState() {
         val t = tm ?: return
 
-        if (Build.VERSION.SDK_INT >= 31) {
-            // 31+ 只能拿到三态，号码得自己去 CallLog 里捞
-            val exec = Executor { r -> main.post(r) }
-            val cb = object : TelephonyCallback(), TelephonyCallback.CallStateListener {
-                override fun onCallStateChanged(state: Int) = onCallState(state, null)
-            }
-            t.registerTelephonyCallback(exec, cb)
-            modern = cb
-        } else {
-            // 无参构造是 API 1 就有的，带 Executor 的构造要 31+，这里只能用它
-            val l = object : PhoneStateListener() {
-                override fun onCallStateChanged(state: Int, phoneNumber: String?) =
-                    onCallState(state, phoneNumber)
+        // 注册失败不该拖死进程：撞上 TelephonyRegistry 的监听器上限时，
+        // 抛的是 IllegalStateException，只记一笔继续跑，别把链路一起带走。
+        runCatching {
+            if (Build.VERSION.SDK_INT >= 31) {
+                // 31+ 只能拿到三态，号码得自己去 CallLog 里捞
+                val exec = Executor { r -> main.post(r) }
+                val cb = object : TelephonyCallback(), TelephonyCallback.CallStateListener {
+                    override fun onCallStateChanged(state: Int) = onCallState(state, null)
+                }
+                t.registerTelephonyCallback(exec, cb)
+                modern = cb
+            } else {
+                // 无参构造是 API 1 就有的，带 Executor 的构造要 31+，这里只能用它
+                val l = object : PhoneStateListener() {
+                    override fun onCallStateChanged(state: Int, phoneNumber: String?) =
+                        onCallState(state, phoneNumber)
 
-                override fun onSignalStrengthsChanged(s: android.telephony.SignalStrength) =
-                    pushSignal()
+                    override fun onSignalStrengthsChanged(s: android.telephony.SignalStrength) =
+                        pushSignal()
+                }
+                t.listen(
+                    l,
+                    PhoneStateListener.LISTEN_CALL_STATE or PhoneStateListener.LISTEN_SIGNAL_STRENGTHS,
+                )
+                legacy = l
             }
-            t.listen(
-                l,
-                PhoneStateListener.LISTEN_CALL_STATE or PhoneStateListener.LISTEN_SIGNAL_STRENGTHS,
-            )
-            legacy = l
-        }
+        }.onFailure { log("注册通话状态监听失败：${it.message}") }
     }
 
     private fun onCallState(state: Int, numberHint: String?) {
@@ -245,6 +339,7 @@ class PhoneTelephony(
     }.getOrDefault(0L)
 
     private fun watchSms() {
+        if (smsObserver != null) return
         if (!has(Manifest.permission.READ_SMS)) {
             log("没有 READ_SMS，短信共享不可用")
             return
@@ -393,6 +488,36 @@ class PhoneTelephony(
 
     companion object {
         private const val TAG = "AndroidShareTel"
+
+        @Volatile
+        private var instance: PhoneTelephony? = null
+
+        /**
+         * 进程内只留一个实例。
+         *
+         * TelephonyRegistry 对单个 pid 能挂的监听器数量有硬上限，超了直接抛
+         * IllegalStateException 把整个进程打死（`has exceeded the number of
+         * permissible registered listeners`）。而 LinkService 与
+         * LinkServerService 每次建链都会要一份 PhoneTelephony——用普通构造的话，
+         * 旧实例的 callback 一直挂着不释放，来回连几次就撞上限：这正是"建立连接
+         * 时卡住、手机端崩掉"的根源。
+         *
+         * 连接会重来，sink 也就跟着换，所以每次取用时把 sink/log 刷成最新的。
+         */
+        fun get(
+            ctx: Context,
+            sink: (Int, ByteArray) -> Boolean,
+            log: (String) -> Unit = { Log.i(TAG, it) },
+        ): PhoneTelephony = synchronized(this) {
+            val cur = instance
+            if (cur != null) {
+                cur.sink = sink
+                cur.log = log
+                cur
+            } else {
+                PhoneTelephony(ctx.applicationContext, sink, log).also { instance = it }
+            }
+        }
 
         /** 通信共享要用到的全部运行时权限，CaptureActivity 申请时直接用这个数组。 */
         val PERMISSIONS = arrayOf(

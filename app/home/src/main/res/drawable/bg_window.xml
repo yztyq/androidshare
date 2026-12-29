@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  文件互传浮动窗的底色：白色圆角。
+
+  窗口本身是透明的（主题里 windowBackground=@android:color/transparent），
+  圆角由这一层画，所以四个角外面能看到底下的界面。
+-->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <solid android:color="@color/bg" />
+    <corners android:radius="22dp" />
+</shape>

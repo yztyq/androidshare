@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- FileProvider 的可见范围：整棵外部存储。文件管理本来就要读到任意路径，
+     这样才能把用户选中的文件交给外部应用打开。 -->
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <external-path name="external" path="." />
+    <root-path name="root" path="/" />
+</paths>

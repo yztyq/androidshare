@@ -1,0 +1,6 @@
+id=androidshare-pad
+name=安卓互联（平板特权）
+version=1.0
+versionCode=1
+author=yztyq
+description=把安卓互联装成 priv-app 并放行 MODIFY_PHONE_STATE，使平板自带拨号器里出现「安卓互联 SIM」可选；开机后补授运行时权限。

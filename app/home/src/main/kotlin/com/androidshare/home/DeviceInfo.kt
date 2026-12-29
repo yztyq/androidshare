@@ -44,6 +44,8 @@ object DeviceInfo {
     }
 
     /** 只看最小宽度：>=600dp 一律当平板，别再叠 screenLayout 位运算，容易把优先级搞错。 */
-    private fun isTablet(ctx: Context): Boolean =
+    fun isPad(ctx: Context): Boolean =
         ctx.resources.configuration.smallestScreenWidthDp >= 600
+
+    private fun isTablet(ctx: Context): Boolean = isPad(ctx)
 }

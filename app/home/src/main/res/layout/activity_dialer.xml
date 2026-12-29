@@ -1,0 +1,249 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  拨号盘。
+
+  平板被设成默认电话应用后，桌面「电话」图标进的第一个界面就是这里：
+  输号码 → 点绿色的键 → 走「安卓互联」这条通道，由手机用自己的卡拨出去。
+  键面尺寸按手指点得准来定（64dp 高、28dp 圆角），不做九宫格之外的花样。
+-->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@color/bg"
+    android:orientation="vertical"
+    android:paddingHorizontal="28dp"
+    android:paddingVertical="16dp">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="48dp"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
+            android:id="@+id/tv_back"
+            android:layout_width="wrap_content"
+            android:layout_height="match_parent"
+            android:gravity="center_vertical"
+            android:paddingEnd="16dp"
+            android:text="‹ 返回"
+            android:textColor="@color/accent"
+            android:textSize="16sp" />
+
+        <Space
+            android:layout_width="0dp"
+            android:layout_height="1dp"
+            android:layout_weight="1" />
+
+        <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
+            android:id="@+id/tv_peer"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="未连接手机"
+            android:textColor="@color/text_sub"
+            android:textSize="13sp" />
+    </LinearLayout>
+
+    <!-- 号码区：靠右下对齐，跟系统拨号盘一致 -->
+    <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
+        android:id="@+id/tv_number"
+        android:layout_width="match_parent"
+        android:layout_height="72dp"
+        android:gravity="end|center_vertical"
+        android:maxLines="1"
+        android:singleLine="true"
+        android:textColor="@color/text"
+        android:textSize="36sp" />
+
+    <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
+        android:id="@+id/tv_hint"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center"
+        android:text="经手机 SIM 呼出"
+        android:textColor="@color/text_sub"
+        android:textSize="12sp" />
+
+    <TableLayout
+        android:id="@+id/pad"
+        android:layout_width="320dp"
+        android:layout_height="wrap_content"
+        android:layout_gravity="center_horizontal"
+        android:layout_marginTop="20dp"
+        android:stretchColumns="*">
+
+        <TableRow android:layout_height="72dp">
+
+            <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
+                android:layout_width="0dp"
+                android:layout_height="64dp"
+                android:layout_weight="1"
+                android:layout_margin="4dp"
+                android:background="@drawable/bg_key"
+                android:gravity="center"
+                android:text="1"
+                android:textColor="@color/text"
+                android:textSize="26sp" />
+
+            <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
+                android:layout_width="0dp"
+                android:layout_height="64dp"
+                android:layout_weight="1"
+                android:layout_margin="4dp"
+                android:background="@drawable/bg_key"
+                android:gravity="center"
+                android:text="2"
+                android:textColor="@color/text"
+                android:textSize="26sp" />
+
+            <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
+                android:layout_width="0dp"
+                android:layout_height="64dp"
+                android:layout_weight="1"
+                android:layout_margin="4dp"
+                android:background="@drawable/bg_key"
+                android:gravity="center"
+                android:text="3"
+                android:textColor="@color/text"
+                android:textSize="26sp" />
+        </TableRow>
+
+        <TableRow android:layout_height="72dp">
+
+            <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
+                android:layout_width="0dp"
+                android:layout_height="64dp"
+                android:layout_weight="1"
+                android:layout_margin="4dp"
+                android:background="@drawable/bg_key"
+                android:gravity="center"
+                android:text="4"
+                android:textColor="@color/text"
+                android:textSize="26sp" />
+
+            <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
+                android:layout_width="0dp"
+                android:layout_height="64dp"
+                android:layout_weight="1"
+                android:layout_margin="4dp"
+                android:background="@drawable/bg_key"
+                android:gravity="center"
+                android:text="5"
+                android:textColor="@color/text"
+                android:textSize="26sp" />
+
+            <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
+                android:layout_width="0dp"
+                android:layout_height="64dp"
+                android:layout_weight="1"
+                android:layout_margin="4dp"
+                android:background="@drawable/bg_key"
+                android:gravity="center"
+                android:text="6"
+                android:textColor="@color/text"
+                android:textSize="26sp" />
+        </TableRow>
+
+        <TableRow android:layout_height="72dp">
+
+            <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
+                android:layout_width="0dp"
+                android:layout_height="64dp"
+                android:layout_weight="1"
+                android:layout_margin="4dp"
+                android:background="@drawable/bg_key"
+                android:gravity="center"
+                android:text="7"
+                android:textColor="@color/text"
+                android:textSize="26sp" />
+
+            <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
+                android:layout_width="0dp"
+                android:layout_height="64dp"
+                android:layout_weight="1"
+                android:layout_margin="4dp"
+                android:background="@drawable/bg_key"
+                android:gravity="center"
+                android:text="8"
+                android:textColor="@color/text"
+                android:textSize="26sp" />
+
+            <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
+                android:layout_width="0dp"
+                android:layout_height="64dp"
+                android:layout_weight="1"
+                android:layout_margin="4dp"
+                android:background="@drawable/bg_key"
+                android:gravity="center"
+                android:text="9"
+                android:textColor="@color/text"
+                android:textSize="26sp" />
+        </TableRow>
+
+        <TableRow android:layout_height="72dp">
+
+            <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
+                android:layout_width="0dp"
+                android:layout_height="64dp"
+                android:layout_weight="1"
+                android:layout_margin="4dp"
+                android:background="@drawable/bg_key"
+                android:gravity="center"
+                android:text="*"
+                android:textColor="@color/text"
+                android:textSize="26sp" />
+
+            <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
+                android:layout_width="0dp"
+                android:layout_height="64dp"
+                android:layout_weight="1"
+                android:layout_margin="4dp"
+                android:background="@drawable/bg_key"
+                android:gravity="center"
+                android:text="0"
+                android:textColor="@color/text"
+                android:textSize="26sp" />
+
+            <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
+                android:layout_width="0dp"
+                android:layout_height="64dp"
+                android:layout_weight="1"
+                android:layout_margin="4dp"
+                android:background="@drawable/bg_key"
+                android:gravity="center"
+                android:text="#"
+                android:textColor="@color/text"
+                android:textSize="26sp" />
+        </TableRow>
+    </TableLayout>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="96dp"
+        android:gravity="center"
+        android:orientation="horizontal">
+
+        <!-- 退格：长按一次清空，短按删一位 -->
+        <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
+            android:id="@+id/btn_backspace"
+            android:layout_width="64dp"
+            android:layout_height="64dp"
+            android:background="@drawable/bg_key"
+            android:gravity="center"
+            android:text="⌫"
+            android:textColor="@color/text_sub"
+            android:textSize="22sp" />
+
+        <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
+            android:id="@+id/btn_call"
+            android:layout_width="80dp"
+            android:layout_height="80dp"
+            android:layout_marginStart="40dp"
+            android:background="@drawable/bg_call"
+            android:gravity="center"
+            android:text="呼叫"
+            android:textColor="#FFFFFF"
+            android:textSize="17sp" />
+    </LinearLayout>
+
+</LinearLayout>

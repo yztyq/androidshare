@@ -102,6 +102,22 @@ class BlePair(private val ctx: Context) {
     @Volatile var idProvider: () -> String = { "" }
     @Volatile var nameProvider: () -> String = { "" }
 
+    /**
+     * 掉到文件日志的出口，由 app 层注入（FileLog）。
+     *
+     * 红魔那台 `logcat --pid` 对这个进程一行都不给，蓝牙这一路出问题时
+     * 只能靠"发过去了但对方没反应"这种描述猜；所以配对/广播/连接状态
+     * 全部走这个出口落到 as.log，出事就能直接看是哪一步断的。
+     */
+    @Volatile var logSink: ((String) -> Unit)? = null
+
+    private fun note(msg: String) {
+        try {
+            logSink?.invoke(msg)
+        } catch (_: Exception) {
+        }
+    }
+
     fun isEnabled(): Boolean = try {
         adapter?.isEnabled == true
     } catch (_: Exception) {
@@ -117,19 +133,34 @@ class BlePair(private val ctx: Context) {
     // ------------------------------------------------------------ 广播 + GATT
 
     fun startBeacon(): Boolean {
-        val a = adapter ?: return false
-        if (!a.isEnabled) {
-            Log.w(TAG, "蓝牙没开，配对扫描不可用")
+        val a = adapter ?: run {
+            note("起广播失败：拿不到 BluetoothAdapter")
             return false
         }
-        if (server != null) return true
+        if (!a.isEnabled) {
+            Log.w(TAG, "蓝牙没开，配对扫描不可用")
+            note("起广播失败：蓝牙没开")
+            return false
+        }
+        if (server != null) {
+            // 坑：server 非空不代表广播还在发。对端连过、系统抢占广播、或某次 stopBeacon
+            // 之后 advertising 已被置 false，而 server 仍留着；原来这里直接 return true，
+            // 表现就是"点开启广播什么也没干"，对端扫描 0 台、永远建不上连。
+            note("GATT server 已在，检查广播：advertising=$advertising")
+            if (!advertising) startAdvertise()
+            return true
+        }
 
         val srv = try {
             manager?.openGattServer(ctx, serverCallback)
         } catch (e: Exception) {
             Log.w(TAG, "开 GATT server 失败：${e.message}")
+            note("开 GATT server 异常：${e.javaClass.simpleName} ${e.message}")
             null
-        } ?: return false
+        } ?: run {
+            note("开 GATT server 返回 null")
+            return false
+        }
 
         val service = BluetoothGattService(BleUuids.SERVICE, BluetoothGattService.SERVICE_TYPE_PRIMARY)
         service.addCharacteristic(newChar(BleUuids.CHAR_IP))
@@ -157,10 +188,11 @@ class BlePair(private val ctx: Context) {
                 )
             },
         )
-        srv.addService(service)
+        val added = srv.addService(service)
         server = srv
         startAdvertise()
         Log.i(TAG, "配对广播已开，service=${BleUuids.SERVICE}")
+        note("配对广播已开 service=${BleUuids.SERVICE} addService=$added")
         return true
     }
 
@@ -191,6 +223,7 @@ class BlePair(private val ctx: Context) {
             null
         } ?: run {
             Log.w(TAG, "这台设备不支持 BLE 广播")
+            note("这台设备没有 BLE advertiser，广播起不来")
             return
         }
         advertiser = adv
@@ -213,6 +246,7 @@ class BlePair(private val ctx: Context) {
             }
         } catch (e: Exception) {
             Log.w(TAG, "起广播失败：${e.message}")
+            note("startAdvertising 异常：${e.javaClass.simpleName} ${e.message}")
         }
     }
 
@@ -223,11 +257,21 @@ class BlePair(private val ctx: Context) {
         override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {
             advertising = true
             Log.i(TAG, "广播已生效")
+            note("广播已生效 withName=$advWithName")
         }
 
         override fun onStartFailure(errorCode: Int) {
+            // 3 = ALREADY_STARTED：前面那次广播其实还在发，是正常状态，不能当成失败
+            // 把 advertising 打成 false，否则下一次调用又会重复去启一遍。
+            if (errorCode == AdvertiseCallback.ADVERTISE_FAILED_ALREADY_STARTED) {
+                advertising = true
+                Log.i(TAG, "广播已在发（重复启动）")
+                note("广播已在发（重复启动）")
+                return
+            }
             advertising = false
             Log.w(TAG, "广播失败 code=$errorCode")
+            note("广播失败 code=$errorCode withName=$advWithName")
             // 1 = DATA_TOO_LARGE：多半是设备名太长，去掉名字重来一次
             if (advWithName && errorCode == AdvertiseCallback.ADVERTISE_FAILED_DATA_TOO_LARGE) {
                 advWithName = false
@@ -241,12 +285,33 @@ class BlePair(private val ctx: Context) {
     /** 主机端的配对通道；对端往 CHAR_REQ 写东西时由 serverCallback 交给它。 */
     @Volatile private var hostLink: BleLink? = null
 
+    /**
+     * 主机端的**授权待命**通道。和 [hostLink] 必须分开存。
+     *
+     * 原来两者共用一个 `hostLink` 槽，实测后果很硬：用户点一下「开启广播」（走配对通道
+     * [openHostChannel]，会新建一条 link 覆盖 `hostLink`），授权待命那条 link 就被顶掉，
+     * 对端发来的 CONSENT_REQ 入的是新 link 的队列，而 [com.androidshare.home.ConsentRunner]
+     * 的读线程还阻塞在旧 link 上——于是"发过去了、对方永远没反应"。
+     */
+    @Volatile private var consentLink: BleLink? = null
+
+    /** 主机侧统一拼包再按 type 分派：配对报文 0x01-0x04 归配对通道，0x21-0x23 归授权通道。 */
+    private val router = PacketAssembler()
+
+    /** 最近一次写进来的对端；notify 回写要用它，不能再看 hostLink（可能为空）。 */
+    @Volatile private var lastPeer: BluetoothDevice? = null
+
+    @Volatile private var lastMtu: Int = 23
+
     /** notify 是异步的，onNotificationSent 才表示发出去，用它给连发节流。 */
     @Volatile private var notifyGate: java.util.concurrent.CountDownLatch? = null
 
     private val serverCallback = object : BluetoothGattServerCallback() {
         override fun onConnectionStateChange(device: BluetoothDevice?, status: Int, newState: Int) {
             Log.i(TAG, "server 侧连接：status=$status newState=$newState dev=${device?.address}")
+            if (newState == BluetoothProfile.STATE_CONNECTED) lastPeer = device
+            if (newState == BluetoothProfile.STATE_DISCONNECTED && lastPeer?.address == device?.address) lastPeer = null
+            note("server 连接事件 status=$status newState=$newState dev=${device?.address} link=${hostLink != null}")
         }
 
         override fun onCharacteristicReadRequest(
@@ -279,10 +344,22 @@ class BlePair(private val ctx: Context) {
             value: ByteArray?,
         ) {
             val uuid = characteristic?.uuid ?: return
-            if (uuid != BleUuids.CHAR_REQ) return
+            if (uuid != BleUuids.CHAR_REQ) {
+                note("写请求落到非 REQ 特征：$uuid")
+                return
+            }
             val body = value ?: ByteArray(0)
             Log.i(TAG, "收到写请求 ${body.size}B resp=$responseNeeded")
-            if (body.isNotEmpty()) hostLink?.deliver(device, body)
+            val h = hostLink
+            note(
+                "收到写请求 ${body.size}B resp=$responseNeeded " +
+                    "hostLink=${h?.let { System.identityHashCode(it) }} " +
+                    "consentLink=${consentLink?.let { System.identityHashCode(it) }}",
+            )
+            if (body.isNotEmpty()) {
+                if (device != null) lastPeer = device
+                for (p in router.feed(body)) route(device, p)
+            }
             if (responseNeeded) {
                 try {
                     server?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, null)
@@ -311,6 +388,7 @@ class BlePair(private val ctx: Context) {
             value: ByteArray?,
         ) {
             Log.i(TAG, "descriptor 写：${descriptor?.uuid} ${value?.size ?: 0}B resp=$responseNeeded")
+            note("descriptor 写 ${descriptor?.uuid} resp=$responseNeeded")
             if (responseNeeded) {
                 try {
                     server?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, null)
@@ -319,6 +397,27 @@ class BlePair(private val ctx: Context) {
                 }
             }
         }
+    }
+
+    /**
+     * 主机侧收到整包后的分派。
+     *
+     * 依据是 `PairWire` 帧头里的 type：配对流程只用 0x01-0x04，授权流程只用 0x21-0x23，
+     * 两者没有交集，所以可以按 type 精确路由，不必靠"哪个通道最后建立"这种时序猜测。
+     */
+    private fun route(device: BluetoothDevice?, p: Pair<Int, ByteArray>) {
+        val isConsent = p.first == ConsentWire.PKT_REQ ||
+            p.first == ConsentWire.PKT_ACCEPT ||
+            p.first == ConsentWire.PKT_REJECT
+        val l = if (isConsent) consentLink else hostLink
+        if (l == null) {
+            note("包 type=${p.first} ${p.second.size}B 到了，但${if (isConsent) "授权" else "配对"}通道没开，丢弃")
+            return
+        }
+        if (l.peer == null && device != null) l.peer = device
+        lastMtu = l.mtu
+        l.offerPacket(p)
+        note("路由 type=${p.first} ${p.second.size}B → ${if (isConsent) "授权" else "配对"}通道")
     }
 
     private var scanner: BluetoothLeScanner? = null
@@ -369,6 +468,7 @@ class BlePair(private val ctx: Context) {
 
             override fun onScanFailed(errorCode: Int) {
                 Log.w(TAG, "扫描失败 code=$errorCode")
+                note("扫描失败 code=$errorCode")
                 scanCallback = null
                 onDone(found.values.sortedByDescending { it.rssi })
             }
@@ -385,8 +485,10 @@ class BlePair(private val ctx: Context) {
         try {
             sc.startScan(listOf(filter), settings, cb)
             Log.i(TAG, "开始扫描 ${durationMs}ms")
+            note("开始扫描 ${durationMs}ms")
         } catch (e: Exception) {
             Log.w(TAG, "起扫描失败：${e.message}")
+            note("起扫描异常：${e.javaClass.simpleName} ${e.message}")
             scanCallback = null
             onDone(emptyList())
             return
@@ -396,7 +498,9 @@ class BlePair(private val ctx: Context) {
         HANDLER.postDelayed({
             if (scanCallback === cb) {
                 stopScan()
-                onDone(found.values.sortedByDescending { it.rssi })
+                val list = found.values.sortedByDescending { it.rssi }
+                note("扫描结束，发现 ${list.size} 台：${list.joinToString { "${it.name}@${it.device.address}" }}")
+                onDone(list)
             }
         }, durationMs)
     }
@@ -543,7 +647,8 @@ class BlePair(private val ctx: Context) {
             writer = { bytes -> notifyPeer(bytes) },
             closer = {
                 hostLink = null
-                stopBeacon()
+                // 授权待命也在用这条广播：它还活着就别撤，否则下一次建连要等两秒广告生效
+                if (consentLink == null) stopBeacon()
             },
         )
         hostLink = link
@@ -566,14 +671,15 @@ class BlePair(private val ctx: Context) {
             closer = { hostLink = null },
         )
         link.markOpen()
-        hostLink = link
+        consentLink = link
+        note("授权通道已建 link=${System.identityHashCode(link)} server=${System.identityHashCode(this)}")
         onOpen(link)
     }
 
     /** 撤掉授权待命。要去做配对（独占 server/advertiser）之前先调这个。 */
     fun stopConsentHost() {
-        val l = hostLink
-        hostLink = null
+        val l = consentLink
+        consentLink = null
         try {
             l?.close()
         } catch (_: Exception) {
@@ -582,15 +688,14 @@ class BlePair(private val ctx: Context) {
 
     /** 把一段字节按 MTU 切片，逐片 notify 给对端，等上一片真发出去再发下一片。 */
     private fun notifyPeer(bytes: ByteArray) {
-        val link = hostLink ?: return
-        val dev = link.peer ?: return
+        val dev = lastPeer ?: hostLink?.peer ?: consentLink?.peer ?: return
         val srv = server ?: return
         val rsp = try {
             srv.getService(BleUuids.SERVICE)?.getCharacteristic(BleUuids.CHAR_RSP)
         } catch (_: Exception) {
             null
         } ?: return
-        for (part in chunk(bytes, (link.mtu - 3).coerceAtLeast(20))) {
+        for (part in chunk(bytes, (lastMtu - 3).coerceAtLeast(20))) {
             val gate = java.util.concurrent.CountDownLatch(1)
             notifyGate = gate
             try {
@@ -627,6 +732,7 @@ class BlePair(private val ctx: Context) {
         val cb = object : BluetoothGattCallback() {
             override fun onConnectionStateChange(g: BluetoothGatt?, status: Int, newState: Int) {
                 Log.i(TAG, "客户端状态：status=$status newState=$newState")
+                note("client 状态 status=$status newState=$newState")
                 when {
                     newState == BluetoothProfile.STATE_CONNECTED -> {
                         link.gatt = g
@@ -680,9 +786,11 @@ class BlePair(private val ctx: Context) {
                 val rsp = svc?.getCharacteristic(BleUuids.CHAR_RSP)
                 val req = svc?.getCharacteristic(BleUuids.CHAR_REQ)
                 if (svc == null || rsp == null || req == null) {
+                    note("client 服务发现：svc=${svc != null} rsp=${rsp != null} req=${req != null}（对端没有配对通道）")
                     fail("对端没有配对通道")
                     return
                 }
+                note("client 服务发现 OK，开始订阅 RSP")
                 try {
                     g?.setCharacteristicNotification(rsp, true)
                     val cccd = rsp.getDescriptor(BleUuids.CCCD)
@@ -722,12 +830,19 @@ class BlePair(private val ctx: Context) {
         try {
             link.gatt = device.connectGatt(ctx, false, cb, BluetoothDevice.TRANSPORT_LE)
         } catch (e: Exception) {
+            note("client connectGatt 异常：${e.javaClass.simpleName} ${e.message}")
             onFail("连不上：${e.message}")
             return
         }
         clientLink = link
+        note("client connectGatt 已发起 dev=${device.address}")
         // 连上来了但服务/订阅一直不回来，不能干等
-        HANDLER.postDelayed({ if (!link.isOpen) fail("配对通道连接超时") }, 10_000)
+        HANDLER.postDelayed({
+            if (!link.isOpen) {
+                note("client 配对通道连接超时（10s 内没走完服务发现/订阅）")
+                fail("配对通道连接超时")
+            }
+        }, 10_000)
     }
 
     @Volatile private var clientLink: BleLink? = null
@@ -744,6 +859,7 @@ class BlePair(private val ctx: Context) {
             null
         } ?: run {
             Log.w(TAG, "写失败：拿不到 REQ 特征")
+            note("写失败：拿不到 REQ 特征")
             return
         }
         for (part in chunk(bytes, (l.mtu - 3).coerceAtLeast(20))) {
@@ -763,14 +879,19 @@ class BlePair(private val ctx: Context) {
                         break
                     }
                     Log.w(TAG, "写被拒（第 $attempt 次），${part.size}B")
+                    note("写被拒（第 $attempt 次），${part.size}B")
                 } catch (e: Exception) {
                     Log.w(TAG, "写异常（第 $attempt 次）：${e.message}")
+                    note("写异常（第 $attempt 次）：${e.javaClass.simpleName} ${e.message}")
                 } finally {
                     writeGate = null
                 }
                 Thread.sleep(120)
             }
-            if (!ok) Log.w(TAG, "这一片没发出去，${part.size}B")
+            if (!ok) {
+                Log.w(TAG, "这一片没发出去，${part.size}B")
+                note("这一片没发出去，${part.size}B")
+            }
         }
     }
 
@@ -844,7 +965,22 @@ class BleLink internal constructor(
     }
 
     fun deliver(bytes: ByteArray) {
-        for (p in assembler.feed(bytes)) queue.offer(p)
+        val pkts = assembler.feed(bytes)
+        // 分片到了却拼不出包时，只看"收到写请求 20B"是完全没法定位的：
+        // 到底是首字节没对上 MAGIC，还是长度字段把整帧判成"还没收完"，
+        // 必须把首 4 字节和拼包结果一起落盘。
+        com.androidshare.transport.CshrLog.i(
+            "AndroidShareBle",
+            "投递 ${bytes.size}B → 拼出 ${pkts.size} 包（首4=" +
+                bytes.take(4).joinToString(" ") { String.format("%02X", it) } +
+                " self=${System.identityHashCode(this@BleLink)}）",
+        )
+        for (p in pkts) queue.offer(p)
+    }
+
+    /** 已经拼好的整包直接入队（主机侧由 [BlePair] 的路由器统一拼包后调用）。 */
+    fun offerPacket(p: Pair<Int, ByteArray>) {
+        queue.offer(p)
     }
 
     override fun write(bytes: ByteArray) = writer(bytes)

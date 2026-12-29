@@ -30,3 +30,10 @@ include(":phone:app")
 
 // 正式应用壳：一个 APK 两副面孔，采集与接收都作为 library 被它打包
 include(":app:home")
+
+// LSPosed 侧：Xposed API 编译期桩 + 把 OPPO vircomm 数据面桥到 AndroidShare TCP 的模块
+include(":lsp:xposed-api-stub")
+include(":lsp:vircomm")
+
+// LSPosed 侧：把自带拨号器 / 短信应用的呼出改投到安卓互联通道
+include(":lsp:nativedial")

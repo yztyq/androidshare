@@ -2,6 +2,8 @@ package com.androidshare.home
 
 import android.app.Application
 import com.androidshare.auth.Pairing
+import com.androidshare.home.cast.CastAgent
+import com.androidshare.home.telecom.PhoneAccounts
 import com.androidshare.pair.PairStore
 
 /**
@@ -20,6 +22,10 @@ class ShareApp : Application() {
     override fun onCreate() {
         super.onCreate()
 
+        // 进程一起来就把文件日志挂上：红魔那台机器 logcat 读不出来，
+        // 不落盘的话出了事只能靠猜。
+        FileLog.init(this)
+
         val settings = AppSettings(this)
         val pairKey = PairStore(this).pairKey()
 
@@ -36,5 +42,14 @@ class ShareApp : Application() {
         // 配对过就用配对密钥，没配对才走口令派生。
         // 这一步必须在这里：服务/接收端被系统直接拉起时也要拿到同一份密钥。
         Pairing.usePairKey(pairKey)
+
+        // 电话账号也在这里注册：Telecom 可能在任何入口被拉起，账号必须早就存在，
+        // 否则「拨号器里选安卓互联」这一步根本不会出现这个选项。
+        // registerPhoneAccount 是幂等的，重复调用不会多出账号。
+        PhoneAccounts.ensure(this)
+
+        // 投屏控制帧的响应者必须常驻：首页不在栈里时也要能被叫醒。
+        // 以前它挂在 HomeActivity 上，用户一退出首页，「平板点投屏」就变成无人处理。
+        CastAgent.init(this)
     }
 }

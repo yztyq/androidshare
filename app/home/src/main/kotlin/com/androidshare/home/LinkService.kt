@@ -13,7 +13,14 @@ import android.os.IBinder
 import android.util.Log
 import com.androidshare.auth.Pairing
 import com.androidshare.capture.PhoneTelephony
+import com.androidshare.home.file.FileClient
+import com.androidshare.home.file.FileLink
+import com.androidshare.home.net.NetRoute
 import com.androidshare.home.net.RootShell
+import com.androidshare.home.telecom.CallAudioPlayer
+import com.androidshare.home.telecom.CallAudioTap
+import com.androidshare.home.telecom.CallBus
+import com.androidshare.home.telecom.RemoteDialer
 import com.androidshare.net.NetTunnel
 import com.androidshare.share.AppState
 import com.androidshare.transport.CshrFrame
@@ -44,13 +51,16 @@ class LinkService : Service() {
     /** 等对端地址的后台线程（热点刚起、ARP 还没学到时用）。 */
     private var waitThread: Thread? = null
 
+    /** 平板侧压住 Wi-Fi 省电用；不持有就扔。 */
+    private var wifiLock: android.net.wifi.WifiManager.WifiLock? = null
+
     /** 平板那边开了网络共享又没连上时，会把地址告诉这里重试，省得再点一次课程界面。 */
     private val rebootRev = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context?, intent: Intent?) {
             val host = intent?.getStringExtra(EXTRA_HOST) ?: return
-            val port = intent.getIntExtra(EXTRA_PORT, AppSettings.DEFAULT_PORT)
+            val port = intent.getIntExtra(EXTRA_PORT, AppSettings.CHANNEL_PORT)
             if (host == currentHost && link != null) return
-            Log.i(TAG, "收到重连请求 → $host:$port")
+            FileLog.i(TAG, "收到重连请求 → $host:$port")
             stopAll("重新连接")
             startLink(host, port)
         }
@@ -58,7 +68,26 @@ class LinkService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        // 角色自校验：这条"往外连"的客户端只属于平板（使用方）。
+        // 手机端要是也跑起来，它和 7303 的监听端就是同一对设备上开两个方向，
+        // 两边都往 AppState 里写 connected / peerIp，界面就会忽亮忽灭。
+        if (!Role.isPad(this)) {
+            FileLog.w(TAG, "本机是 PHONE 角色，客户端链路不该在这里起，退场")
+            stopSelf()
+        }
         createChannel()
+        // 平板这侧是"连出去"的一端，Wi-Fi 一进省电就会连续丢心跳，
+        // 12 秒判死之后界面就"一会儿已连接、一会儿未连接"。持一把高性能锁压住省电。
+        runCatching {
+            val wm = applicationContext.getSystemService(android.net.wifi.WifiManager::class.java)
+            wifiLock = wm
+                .createWifiLock(android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF, "androidshare:link")
+                .apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            FileLog.i(TAG, "Wi-Fi 高性能锁已持有")
+        }.onFailure { FileLog.w(TAG, "Wi-Fi 高性能锁拿不到：${it.message}") }
         val f = IntentFilter(ACTION_RECONNECT)
         if (Build.VERSION.SDK_INT >= 33) {
             registerReceiver(rebootRev, f, Context.RECEIVER_NOT_EXPORTED)
@@ -72,9 +101,9 @@ class LinkService : Service() {
         when (intent?.action) {
             ACTION_START -> {
                 val host = intent.getStringExtra(EXTRA_HOST).orEmpty()
-                val port = intent.getIntExtra(EXTRA_PORT, AppSettings.DEFAULT_PORT)
+                val port = intent.getIntExtra(EXTRA_PORT, AppSettings.CHANNEL_PORT)
                 if (port <= 0) {
-                    Log.e(TAG, "目标端口无效：$port")
+                    FileLog.e(TAG, "目标端口无效：$port")
                     stopSelf()
                     return START_NOT_STICKY
                 }
@@ -87,6 +116,14 @@ class LinkService : Service() {
                 )
                 if (link == null) {
                     if (host.isNotBlank()) startLink(host, port) else waitForHost(port)
+                } else if (host.isNotBlank() && host != currentHost) {
+                    // 已经在连一个错地址时，链路自己的重连循环会一直只试那一个地址，
+                    // 新传进来的地址根本轮不到。实测平板连上手机热点（10.94.52.228）后，
+                    // 这条链路仍对着 settings 里残留的 192.168.3.1 重试了 8 次，
+                    // 界面就长期停在"手机：未连接"。地址一变就重建。
+                    FileLog.i(TAG, "目标地址变了：$currentHost → $host，重建链路")
+                    stopAll("地址变更")
+                    startLink(host, port)
                 }
             }
 
@@ -95,7 +132,7 @@ class LinkService : Service() {
                 stopSelf()
             }
 
-            else -> Log.w(TAG, "未知指令：${intent?.action}")
+            else -> FileLog.w(TAG, "未知指令：${intent?.action}")
         }
         return START_NOT_STICKY
     }
@@ -117,9 +154,11 @@ class LinkService : Service() {
             // 只能杀进程重来。这里改成前 3 分钟每秒找，之后每 60 秒找一次，一直等下去。
             while (!Thread.currentThread().isInterrupted) {
                 if (link != null) return@Thread
-                val h = AppState.peerIp.ifBlank { s.host }.ifBlank { discoverPeerIp() }
+                val h = hotspotHost().ifBlank {
+                    AppState.peerIp.ifBlank { s.host }.ifBlank { discoverPeerIp() }
+                }
                 if (h.isNotBlank()) {
-                    Log.i(TAG, "等到对端地址 → $h，开始连接")
+                    FileLog.i(TAG, "等到对端地址 → $h，开始连接")
                     // 自己发现的地址也回写：投屏卡片、采集服务都从这两处取地址，
                     // 只在链路服务内部知道的话，界面那边还是"不知道对端在哪"。
                     AppState.peerIp = h
@@ -158,15 +197,44 @@ class LinkService : Service() {
             }
             .map { it.first }
             .firstOrNull()
-            ?.also { Log.i(TAG, "从 ARP 表发现对端 $it") }
+            ?.also { FileLog.i(TAG, "从 ARP 表发现对端 $it") }
             ?: ""
+    }
+
+    /**
+     * 当前就挂在手机的软热点上时，手机地址就是**本机 Wi-Fi 的网关**。
+     *
+     * 为什么必须以这里为优先：手机同时连着家里 Wi-Fi 时，蓝牙特征里报出来的"我的 IP"
+     * 是家里那个网段（实测 `192.168.3.1`），而热点接口是另一个网段（实测 `10.94.52.155`）。
+     * 平板照着蓝牙报的地址去连 7303，必然 `ECONNREFUSED / ENETUNREACH`——现象就是
+     * "同意也点了、双方都显示已授权，但通道永远连不上"。
+     *
+     * 之所以再判一次 SSID 前缀 `AS`：平板也可能连在别的 Wi-Fi 上，那时候网关是路由器，
+     * 拿它当手机地址只会白试一轮。
+     */
+    private fun hotspotHost(): String {
+        val ssid = currentSsid()
+        if (!ssid.startsWith("AS")) return ""
+        val gw = NetRoute.defaultGateway(this) ?: return ""
+        FileLog.i(TAG, "当前在热点 $ssid 上，网关 $gw 当手机地址")
+        return gw
+    }
+
+    /** 取当前 SSID：root 的 `cmd wifi status` 最稳（App 内 connectionInfo 在部分 ROM 上是 `<unknown ssid>`）。 */
+    private fun currentSsid(): String {
+        val out = sh("cmd wifi status")
+        Regex("""connected to "([^"]+)"""").find(out)?.groupValues?.get(1)?.let { return it }
+        return runCatching {
+            val wm = getSystemService(android.net.wifi.WifiManager::class.java)
+            wm?.connectionInfo?.ssid?.trim('"') ?: ""
+        }.getOrDefault("")
     }
 
     /** 走 [RootShell] 常驻会话：这里只是在等地址时读一次 ARP，别为它现起一个 Magisk app_process。 */
     private fun sh(cmd: String): String = try {
         RootShell.exec(cmd, 10).trim()
     } catch (t: Throwable) {
-        Log.w(TAG, "sh 失败：$cmd", t)
+        FileLog.e(TAG, "sh 失败：$cmd", t)
         ""
     }
 
@@ -176,7 +244,11 @@ class LinkService : Service() {
         // 统一在这里落一份：投屏卡片和采集服务只从 AppState / settings 取地址，
         // 链路段自己知道是不够的——否则会出现"通道明明是通的，点投屏却说等对端"。
         AppState.peerIp = host
-        AppSettings(this).host = host
+        val s = AppSettings(this)
+        s.host = host
+        // 端口也要落：重连线程用的是 settings.channelPort，不落就会出现"首次连对端口、
+        // 重连一次退回默认 7301"的错位。
+        s.channelPort = port
         link = CshrLink(
             host = host,
             port = port,
@@ -187,10 +259,28 @@ class LinkService : Service() {
             psk = Pairing.psk(),
         ).also { it.start() }
 
-        telephony = PhoneTelephony(
-            ctx = this,
-            sink = { type, payload -> link?.send(type, payload) ?: false },
-        ).also { it.start() }
+        // 电话业务的出口：CallBus 不持有链路对象，拨号时现取。
+        // 链路被替换或置空后自然失效，不会往已经断掉的 socket 里写。
+        CallBus.sender = { type, payload -> link?.send(type, payload) ?: false }
+        // 文件互传共用这条链路：平板侧是"提请求"的一端，发送口同样现取
+        FileLink.sender = { type, payload -> link?.send(type, payload) ?: false }
+
+        // 本机是平板（使用方）：SIM 在手机那头，这台机器没有 telephony 可读，
+        // 也就不该注册任何通话/短信监听。以前这里无条件启动，等于在平板上白占
+        // 一个 TelephonyCallback 注册位——而那个注册位是有上限的，攒满了整进程崩。
+        if (Role.isPhone(this)) {
+            telephony = PhoneTelephony.get(
+                ctx = this,
+                sink = { type, payload -> link?.send(type, payload) ?: false },
+            ).also { it.start() }
+        }
+
+        // 只有手机端当"拨号执行端"；平板端只发请求，不需要自己拨
+        if (Role.isPhone(this)) {
+            RemoteDialer.enable(this)
+            // 手机侧无论是"监听"还是"连出"，都得把通话音频采出来推给平板
+            CallAudioTap.enable(this)
+        }
 
         // 平板 tun 里的每条 TCP 都从这条链路转发出去
         netTunnel = NetTunnel(
@@ -198,9 +288,9 @@ class LinkService : Service() {
                 override fun sendFrame(type: Int, payload: ByteArray) =
                     link?.send(type, payload) ?: false
             },
-            log = { Log.i(TAG, "[网络] $it") },
+            log = { FileLog.i(TAG, "[网络] $it") },
         )
-        Log.i(TAG, "链路启动 → $host:$port（不采集屏幕）")
+        FileLog.i(TAG, "链路启动 → $host:$port（不采集屏幕）")
     }
 
     /** 用户主动停止（点「断开连接」/ 服务销毁）时置位：只有此时才不自动重连。 */
@@ -210,7 +300,7 @@ class LinkService : Service() {
     private val linkListener = object : CshrLink.Listener {
         override fun onConnected() {
             // 这里只是 TCP 通了，还不算"通道通了"：HELLO 与 PSK 认证随后才到。
-            Log.i(TAG, "TCP 已连上，等待会话认证")
+            FileLog.i(TAG, "TCP 已连上，等待会话认证")
             updateNotification("已建立 TCP，正在认证…")
         }
 
@@ -227,7 +317,7 @@ class LinkService : Service() {
          * 端口通但密钥不对时，界面会先显示"已连接"，一两秒后又跳回未连接。
          */
         override fun onAuthenticated() {
-            Log.i(TAG, "会话认证通过，通道可用")
+            FileLog.i(TAG, "会话认证通过，通道可用")
             // 用引用计数而不是直接置真：投屏那条链路也在写 connected，
             // 这里置真、那边断开置假的话，两条一起跑时界面会来回跳。
             if (!refHeld) {
@@ -238,7 +328,7 @@ class LinkService : Service() {
         }
 
         override fun onDisconnected(reason: String) {
-            Log.w(TAG, "链路断开：$reason")
+            FileLog.w(TAG, "链路断开：$reason")
             // 同上：只减自己这一份引用，投屏那条还活着时 connected 保持为真
             if (refHeld) {
                 refHeld = false
@@ -254,7 +344,7 @@ class LinkService : Service() {
                     old?.stop()
                 } catch (_: Throwable) {
                 }
-                waitForHost(AppSettings(this@LinkService).port)
+                waitForHost(AppSettings(this@LinkService).channelPort)
             }
         }
 
@@ -262,15 +352,30 @@ class LinkService : Service() {
             when (frame.type) {
                 CshrFrame.RIL_REQ -> {
                     val t = telephony
-                    if (t == null) Log.w(TAG, "收到 RIL 请求但通信共享未启动")
+                    if (t == null) FileLog.w(TAG, "收到 RIL 请求但通信共享未启动")
                     else t.onRequest(frame.payload)
                 }
                 CshrFrame.NET_OPEN, CshrFrame.NET_DATA,
                 CshrFrame.NET_CLOSE, CshrFrame.NET_DNS -> {
                     val n = netTunnel
-                    if (n == null) Log.w(TAG, "收到 ${frame.typeName()} 但出口未就绪")
+                    if (n == null) FileLog.w(TAG, "收到 ${frame.typeName()} 但出口未就绪")
                     else n.onFrame(frame.type, frame.payload)
                 }
+                // 通话/短信业务帧：op 首字节由 ShareMsg 区分。
+                // RIL_IND 是手机侧主动上报的通道（SIM/信号/通话状态），和 DATA 一样要进业务层，
+                // 否则"手机端挂断"这类状态永远到不了平板，通话会一直挂在 ACTIVE。
+                CshrFrame.DATA, CshrFrame.RIL_IND -> {
+                    // 文件互传（PUT/CHUNK/GET/LIST… 以及它们的 RESULT 回执）跟通话业务
+                    // 共用 DATA 通道，靠载荷首字节分开；文件帧动辄几十 KB，不能进 CallBus。
+                    if (FileClient.interested(frame.payload)) {
+                        FileClient.onPayload(frame.payload)
+                    } else {
+                        CallBus.dispatch(frame.payload)
+                    }
+                }
+
+                // 通话音频帧：手机采的通话下行 PCM，直接灌进平板 AudioTrack
+                CshrFrame.AUDIO -> CallAudioPlayer.write(frame.payload)
                 CshrFrame.HEARTBEAT -> { /* 心跳由 CshrLink 内部回 ACK */ }
                 CshrFrame.VIDEO_FRAME, CshrFrame.KEYFRAME_REQ, CshrFrame.INPUT ->
                     Log.d(TAG, "投屏帧 ${frame.typeName()}，本条链路不处理")
@@ -281,7 +386,10 @@ class LinkService : Service() {
 
     private fun stopAll(reason: String) {
         userStopping = true
-        Log.i(TAG, "停止链路：$reason")
+        // 先断电话出口，避免停止过程中还有通话往死链路里写
+        CallBus.sender = null
+        FileLink.sender = null
+        FileLog.i(TAG, "停止链路：$reason")
         waitThread?.interrupt()
         waitThread = null
         AppState.clearLink()
@@ -299,6 +407,10 @@ class LinkService : Service() {
         try {
             unregisterReceiver(rebootRev)
         } catch (_: Exception) {
+        }
+        runCatching {
+            wifiLock?.let { if (it.isHeld) it.release() }
+            wifiLock = null
         }
         stopAll("服务销毁")
         super.onDestroy()

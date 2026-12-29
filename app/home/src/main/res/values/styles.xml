@@ -8,6 +8,43 @@
         <item name="android:windowLightStatusBar">true</item>
         <item name="android:windowLightNavigationBar">true</item>
         <item name="android:textColorPrimary">@color/text</item>
+        <!--
+          显式钉死 TextView 的默认样式。
+
+          红魔（RedMagicOS 11 / Android 16）上出现过：inflate 首页时
+          "Error inflating class android.widget.TextView ... Failed to resolve
+          attribute at index 4 ... TextAppearance.Compat.Notification.Title"，
+          应用直接闪退。原因是系统的强制换肤把 TextView 的默认 textAppearance
+          指到一个解析不下去的样式上（那个样式的 textColor 引用主题属性，
+          而当时生效的主题里没有它）。这里把 textViewStyle 换成我们自己的、
+          textAppearance 指向 framework 的具体样式，就不再让系统去猜。
+        -->
+        <item name="android:forceDarkAllowed">false</item>
+        <item name="android:textViewStyle">@style/AsTextView</item>
+    </style>
+
+    <style name="AsTextView" parent="@android:style/Widget.Material.TextView">
+        <item name="android:textAppearance">@android:style/TextAppearance.Material.Body1</item>
+        <item name="android:textColor">@color/text</item>
+    </style>
+
+    <!--
+      浮动窗主题：文件互传不占整屏，跟投屏悬浮窗一个量级。
+
+      窗口背景给透明，圆角交给布局里的 bg_window 画——如果这里直接给一个实心
+      windowBackground，系统会把它铺满整块矩形，四个角就又变回直角了。
+      窗口尺寸在 Activity 里按屏幕比例 setLayout。
+    -->
+    <style name="Theme.AndroidShare.Window" parent="@android:style/Theme.Material.Light.Dialog.NoActionBar">
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowIsFloating">true</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:backgroundDimAmount">0.35</item>
+        <item name="android:windowCloseOnTouchOutside">false</item>
+        <item name="android:colorBackground">@color/bg</item>
+        <item name="android:textColorPrimary">@color/text</item>
+        <item name="android:forceDarkAllowed">false</item>
+        <item name="android:textViewStyle">@style/AsTextView</item>
     </style>
 
     <!-- 卡片之间的细分割线 -->
@@ -15,5 +52,18 @@
         <item name="android:layout_width">match_parent</item>
         <item name="android:layout_height">1dp</item>
         <item name="android:background">@color/divider</item>
+    </style>
+
+    <!-- 文件管理顶部的操作块：字形短、点得着，和首页的 bg_chip 一致 -->
+    <style name="FileChip">
+        <item name="android:layout_width">wrap_content</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:background">@drawable/bg_chip</item>
+        <item name="android:paddingStart">14dp</item>
+        <item name="android:paddingEnd">14dp</item>
+        <item name="android:paddingTop">6dp</item>
+        <item name="android:paddingBottom">6dp</item>
+        <item name="android:textColor">@color/accent</item>
+        <item name="android:textSize">13sp</item>
     </style>
 </resources>

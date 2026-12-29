@@ -41,6 +41,18 @@ object ConsentWire {
     const val PKT_ACCEPT = 0x22
     const val PKT_REJECT = 0x23
 
+    /**
+     * "我认识你这个 id，但密钥对不上"。
+     *
+     * 原来自求签名不符时**静默丢弃**：发起方什么都收不到，只能等 60s 超时，界面
+     * 表现为"点了建立连接、对方毫无反应"。而真实原因往往是本机还留着这个对端的
+     * 旧配对记录（对端重装过 App、deviceId 变了，或同一台设备配了两次），老的
+     * pairKey 早已作废。这种情况下必须让发起方知道"去重新配对"，而不是傻等。
+     *
+     * 回这个包不泄露任何密钥信息：只回显 nonce，连"正确的 proof 该是什么"都不给。
+     */
+    const val PKT_STALE = 0x24
+
     private const val NONCE_LEN = 8
     private const val PROOF_LEN = 32
 
@@ -82,6 +94,30 @@ object ConsentWire {
 
     /** ACCEPT / REJECT 只回显 nonce，让发起方确认"这条应答是对着我这次请求的"。 */
     fun echo(nonce: ByteArray): ByteArray = nonce
+
+    /**
+     * 同意时**顺带把热点地址一起回过去**：`nonce(8) | len(1) | ip`。
+     *
+     * 为什么不用"事后再去读 CHAR_IP"：那要再开一条 GATT 连接，而此刻对端正忙着
+     * 起软 AP，实测读 4 轮全是「读取超时」。这条应答通道本来就已经开着、一问一答
+     * 走完就关，把 15 个字节塞进去零成本，而且拿到的就是"我同意你连我的这个地址"。
+     */
+    fun accept(nonce: ByteArray, ip: String): ByteArray {
+        val b = ip.toByteArray(Charsets.UTF_8)
+        val out = java.io.ByteArrayOutputStream(NONCE_LEN + 1 + b.size)
+        out.write(nonce)
+        out.write(b.size.coerceAtMost(60))
+        out.write(b, 0, b.size.coerceAtMost(60))
+        return out.toByteArray()
+    }
+
+    /** 从 ACCEPT 里取地址；REJECT 只有 nonce，取到的是空串。 */
+    fun ipOf(payload: ByteArray): String {
+        if (payload.size <= NONCE_LEN + 1) return ""
+        val len = payload[NONCE_LEN].toInt() and 0xFF
+        if (len <= 0 || NONCE_LEN + 1 + len > payload.size) return ""
+        return String(payload, NONCE_LEN + 1, len, Charsets.UTF_8).trim()
+    }
 
     fun parseEcho(payload: ByteArray): ByteArray? =
         if (payload.size >= NONCE_LEN) payload.copyOfRange(0, NONCE_LEN) else null

@@ -1,0 +1,418 @@
+# 安卓互联 androidshare · 开发者日志（DEVLOG）
+
+> **使用约定（每次会话必须遵守）**
+> 1. **动手之前先读本文件**：尤其读要改的那个功能的「存在Bug」。
+> 2. **收工之前更新本文件**：新发现的 bug 记到「存在Bug」，修好的移到「已修复Bug」表格，并在文末「更新记录」加一条。
+> 3. Bug 编号规则：`F<功能号>-B<序号>`，例如 `F7-B3`。修好后编号保留，状态改「已修」，不再复用。
+> 4. 只写**实测得到的事实**；推测必须标「疑似」，未验证必须标「未验证」。
+> 5. 本文档是唯一权威进度记录；`PROGRESS-2026-12-29.md` 是旧版存档，冲突时以本文件为准。
+
+---
+
+## 0. 环境速查
+
+| 项 | 值 |
+|---|---|
+| 源码树 | `H:\ai\AI\androidshare`（唯一可编译树） |
+| 构建 | `Set-Location H:\ai\AI\androidshare; $env:GRADLE_USER_HOME='H:\Android\gradle-home'; & "H:\Android\gradle-8.11.1\bin\gradle.bat" :app:home:assembleDebug --console=plain --offline` |
+| 产物 | `app\home\build\outputs\apk\debug\home-debug.apk` |
+| adb | `H:\Android\Sdk\platform-tools\adb.exe` |
+| JDK / SDK | `H:\Android\jdk`（17.0.21.1）/ `H:\Android\Sdk` |
+| 平板 | `<平板序列号>`（TB375FC / Pad_6 / ColorOS / SDK37 / MT8792 / 2944×1840 rotation=1） |
+| 手机 | `<手机序列号>`（NX809J / RedMagicOS 11.5.16 / Android16 / SM8850 / 1216×2688） |
+| 手机 su | 绝对路径 `/debug_ramdisk/su`（PATH 里的 su 常不可用） |
+| 日志 | 两端 `/data/data/com.androidshare/files/as.log`（FileLog，256KB 滚动）；平板可用 `su -c logcat` |
+| 端口 | 通信共享 7303 / 投屏 7301 / 配对信令 7302 / 文件走 7303 复用 |
+| 部署 | 两端 `/data/adb/modules/androidshare-{audio,pad}/system/priv-app/AndroidShare/` + 同名 `system/etc/permissions/privapp-permissions-com.androidshare.xml` |
+
+**PowerShell 注意**：`adb shell` 里带 `|` 的管道命令必须整条塞进变量再传（`$cmd='su -c "..."'; & $adb shell $cmd`），否则 PowerShell 会把 `|` 当管道解析。
+
+---
+
+## 1. 功能总表
+
+| # | 功能 | 实现方式 | 状态 |
+|---|---|---|---|
+| F1 | 角色分流（提供方/使用方） | 按"能不能拿到有效 telephony"判一次并缓存，PHONE 起 SoftApHost+LinkServer+PhoneTelephony，PAD 只起 LinkService | 已实现，待复验 |
+| F2 | BLE 配对 | GATT server + 可连接广播（名字放 scan response）+ SAS 配对码双方显示一致后确认 | **已跑通**（2026-12-29 22:32） |
+| F3 | 建连授权（二次确认） | BLE 写 `CONSENT_REQ`，对端弹「请求建立连接」验证码，同意才开热点 | 有 bug（点击无反馈 / AP 不重建） |
+| F4 | 软 AP + 7303 链路 | 手机 `startSoftAp(AS-xxxx)`，平板 `addNetworkSuggestions` 连入，平板连 `<手机IP>:7303` | 有 bug（AP 被系统关掉后不复建） |
+| F5 | 通信共享（通话/SIM/短信） | `ShareMsg` OP_SIM/OP_CALL/OP_DIAL/OP_SMS_SEND 经 7303 双向；`CshrConn` 心跳 2s、**30s 判死**（原 12s 会误杀）；平板侧持 Wi-Fi 高性能锁 | 通话/短信**均已端到端跑通**；链路抖动已放宽判死 |
+| F6 | 平板自带拨号器/短信注入 | LSPosed 模块 `com.androidshare.nativedial` hook `TelecomManager.placeCall`、`SmsManager.send*`，改投广播到 `NativeDialReceiver` | 拨号会秒退且无声；短信 hook 未触发 |
+| F7 | 投屏 | 手机采集→H264→TCP 7301→平板解码显示；信令 0x16/0x17/0x18 由**常驻 CastAgent** 处理（不再依赖首页在栈） | **平板拉取→手机自动弹录屏授权→平板出画面，已实测跑通**（2026-12-29 23:45） |
+| F8 | 网络共享 | 软 AP + 手机侧自补 NAT；平板侧 VpnService/TCP 栈为备选 | 曾验证可用，Metered 标记有问题 |
+| F9 | 文件互传 | `FileMsg` 复用 7303；双栏小窗（可拖动）+ **焦点栏放大 / 另一栏缩成一行摘要** + **命令条在两栏中间**；窗口 60%×62%、左对齐避开投屏窗 | **双向已端到端跑通**（平板→手机 PUT、手机→平板 GET 均实测成功）；受限目录未测 |
+| F10 | 热点名/口令轮换 | `Pairing.apPassphrase(pairKey)` 派生，`AP_ROTATE_MS` 轮换，SSID 形如 `AS-xxxxxx` | 已实现，造成平板侧旧网络残留（见 F4-B2） |
+| F11 | 系统集成（priv-app + 白名单） | Magisk 模块把 APK 装成 priv-app，白名单必须**列全**所有 sig\|priv 权限 | 已修，稳定 |
+| F12 | 调试入口 | `--es as_rdial` `--es as_hangup` `--es as_sms` `--es as_link --ei as_port` `--ei as_listen` 等 | 可用 |
+
+---
+
+## 2. F1 角色分流
+
+**怎么实现**：首页启动时判定一次角色并存缓存；每个前台服务 `onCreate` 自校验角色，不符就 `stopSelf()` 并写一行文件日志（"防误启"比"保证不误调"可靠）。
+
+**存在Bug**：
+
+| 编号 | 现象 | 疑似原因 | 状态 |
+|---|---|---|---|
+| F1-B1 | 同一台机器上曾同时跑 SoftApHostService、LinkServerService、LinkService，`PhoneTelephony` 被创建多次导致崩溃、`AppState` 被双写导致界面忽好忽坏 | 端口/服务生命周期互踩，`AppState` 是进程级单例 | 已收成"一条路径"，待复验 |
+| F1-B2 | 判定依据曾用 `DeviceInfo.isPad`（型号名） | 换一台没卡的手机/有卡的车机就判错 | 已改为按 telephony 能力判，待复验 |
+
+**已修复Bug**：暂无（B1/B2 属"已改未验"）。
+
+---
+
+## 3. F2 BLE 配对
+
+**怎么实现**：`core/.../ble/BlePair.kt`。Service UUID `7fab08bb-1ea0-4259-820b-db00fd100871`；特征 `CHAR_IP/CHAR_ID/CHAR_NAME`(READ)、`CHAR_REQ`(WRITE/NO_RSP)、`CHAR_RSP`(NOTIFY+CCCD)；`setConnectable(true)` + `MODE_LOW_LATENCY` + `TX_POWER_HIGH`，名字放 scan response。发起方 `connectGatt` → 服务发现 → 订阅 RSP → `writePeer` 分片写 20B/片；双方 `PairAgent` 用 SAS 算出 6 位码，两端显示一致后由**被请求方**点「确认」完成。
+
+**存在Bug**：
+
+| 编号 | 现象 | 疑似原因 | 状态 |
+|---|---|---|---|
+| F2-B1 | 配对记录重复：平板右列同时有「手机·NX809J 配对 22:32」和「配对 14:11」两条同一台 | `PairStore` 用 `peerId` 去重，两次配对算出的 id 不同（或写记录时未按 MAC/名称归并） | 未修 |
+| F2-B2 | 平板进首页即用 `openConsentHost` 起了 GATT server + 广播，但按钮显示「开启广播」（`beaconOn=false`），点它只打「复用现有 GATT server」 | UI 状态与真实广播状态不同源 | 未修（是否要常驻未定） |
+
+**已修复Bug**：
+
+| Bug效果 | Bug原因 | 修复部分 |
+|---|---|---|
+| 手机点扫描列表项后毫无反应，握手停在「扫描结束」 | 自动化点击落点算错（点了标题下方空白），不是代码问题；真实点击命中项中心即可 | 无代码改动。**取坐标必须用 `uiautomator dump` 的 `bounds` 中心**，不能按截图估算 |
+| 红魔 logcat 对该进程一行不给，配对卡点无法定位 | 该 ROM 的 logcat 过滤异常 | `BlePair` 加 `logSink`/`note()` 十余处埋点，`HomeActivity` 注入 `FileLog.i("BlePair", …)` |
+
+---
+
+## 4. F3 建连授权（二次确认）
+
+**怎么实现**：`HomeActivity.switchPeer()` → `ConsentRunner.request(peerId)`：先 `stopServing()`（待命 host 与配对广播共用同一个 GATT server，不收掉会被待命吃掉）→ 扫 5s → 逐个 `tryOne` 写 `CONSENT_REQ` → 对端 `showConsentAsk` 弹「请求建立连接 + 验证码」→ 同意后两端各自 `ensureChannel()`。
+
+**存在Bug**：
+
+| 编号 | 现象 | 疑似原因 | 状态 |
+|---|---|---|---|
+| F3-B1 | 点「建立连接」后界面几乎无反馈（toast 一闪即过，随后 10 余秒静默），实际已进入连热点阶段 | toast 太轻 + 无进度态；`request()` 首行 `if (requesting) return` 是全局门闩，上一次请求卡住就永久静默（**疑似**，未取证） | 未修 |
+| F3-B2 | 对端没弹「请求建立连接」，手机 UI 无任何变化（22:33 实测） | 可能 `NO_PEER`（扫不到）/`TIMEOUT`，但结果只靠 toast 传递，事后无痕 | 未修：需把 outcome 写进 as.log |
+| F3-B3 | 「建立连接」按钮同时承担"配对"与"建链"两件事 | 未配对时点它走的是配对流程，进度提示仍是"已请求连接" | 未修（文案/流程需分叉） |
+
+**已修复Bug**：暂无。
+
+---
+
+## 5. F4 软 AP + 7303 链路
+
+**怎么实现**：手机 `SoftApHostService` 调 `WifiManager.startSoftAp`（SSID `AS-xxxxxx`，WPA2，口令由 `pairKey` 派生）；`LinkServerService` 监听 `0.0.0.0:7303`；平板 `SoftApClient` 用 `addNetworkSuggestions` 把历史口令三条候选项交给系统，连上后 `LinkService` 连 `<手机IP>:7303`。
+
+**存在Bug**：
+
+| 编号 | 现象 | 疑似原因 | 状态 |
+|---|---|---|---|
+| F4-B1 | **核心**：手机 `AppState.apUp` 仍为 true，但系统早把 SoftAp 关了（`idleShutdownTimeout=600000`，`wlan2` 接口消失）→ `ensureChannel` 跳过启动 → 只有 7303 在听、没有热点 → 平板一直「等待对方连接」/`ENETUNREACH` | `apUp` 只在 App 内部置位，感知不到系统关 AP | 未修（改法已定，见下） |
+| F4-B2 | 平板日志刷 `Cannot find network with configKey "AS-ea64d4"/"AS-6840c5"/"AS-f8076f"` | 热点口令每次轮换，旧 suggestion 永久留在系统里 | 未修 |
+| F4-B3 | 平板 `WifiInfo` 显示 `Metered hint: true, score: 60` | `WifiNetworkSuggestion.setIsMetered(false)` 对已存在网络不生效 | 未修 |
+| F4-B4 | 平板被系统切回原 Wi-Fi，链路断 | 平板有多条已保存网络，优先级高于 suggestion | 未修 |
+
+**F4-B1 已定的改法**（下次直接做）：
+1. `ensureChannel` 的 sender 分支**删掉 `if (!AppState.apUp)` 门闩**，无条件 `startForegroundService(SoftApHostService)`，服务自身幂等。
+2. `SoftApHostService.onStartCommand` 校验 `wlan2` 接口/AP 真在，不在就重建；`AppState.apUp` 只在系统回调成功时置 true，`stopSoftAp` 回调要能置 false。
+3. 平板 `SoftApClient` 同理：连不上就重新 `addNetworkSuggestions`，并把无效 suggestion 清掉（解 F4-B2）。
+
+**已修复Bug**：暂无。
+
+---
+
+## 6. F5 通信共享（通话 / SIM / 短信）
+
+**怎么实现**：`ShareMsg` 帧经 7303：`OP_SIM(0x01)` 上报 SIM、`OP_CALL(0x02)` 通话状态、`OP_SIGNAL(0x04)` 信号、`OP_DIAL(0x11)`/`OP_HANGUP(0x12)`/`OP_ANSWER(0x13)` 控制、`OP_SMS_SEND(0x14)` 发短信、`OP_RESULT(0x20)` 回执。`CshrConn` 心跳 2s、12s 判死。
+
+**存在Bug**：
+
+| 编号 | 现象 | 疑似原因 | 状态 |
+|---|---|---|---|
+| F5-B1 | 平板收到的 SIM 信息可能为空（曾怀疑"安卓互联断了导致传空"） | 链路断时 `OP_SIM` 帧没重发，平板保留旧/空值 | **已实测：链路重建后 SIM 真的到了平板**（见下）；断链后是否重推仍待验 |
+| F5-B2 | 通话只有半双工：平板麦克风上行未做 | 采集端未实现上行编码 | 未做（功能缺口，非 bug） |
+| F5-B3 | 平板 `files/as.log` 在 22:58 之后**完全停止写入**（当前 23:2x，文件 mtime 仍停在 22:58），App 进程活着、界面正常 | 未定性；可能是 `FileLog` 滚动/写入在后台被冻结，或写失败被静默吞掉 | 未修（这一条会让所有平板侧排障变瞎，优先级高） |
+| F5-B4 | 平板界面显示「通信共享 · 已连接」，但 7303 实际早断了（手机日志停在 22:53，之后只有 SoftAp 心跳） | 连接状态来自缓存/`AppState`，没有按真实 socket 存活刷新 | 未修 |
+
+**本轮实测（2026-12-29 23:0x，关键正向结果）**：手机软 AP `ASf8076f` = `10.94.52.155`，平板 `10.94.52.202` 已连上；手机 `netstat` 见 `[::]:7303 LISTEN` + `ESTABLISHED …10.94.52.2:…`，日志 `平板接入：10.94.52.202:xxxxx，推送 SIM/信号`。平板侧 **SIM 确实到位**：自带拨号盘顶部显示「中国移动的通话详情」，短信编辑页也标「中国移动」，号码与正文正常带入。
+
+**已修复Bug**：
+
+| Bug效果 | Bug原因 | 修复部分 |
+|---|---|---|
+| 平板省电时连丢几个心跳就判死，界面反复"未连接" | 心跳 1.5s / 3s 判死太紧 | `CshrConn` 改 `HEARTBEAT_MS=2000`、`DEAD_MS=12000` |
+
+---
+
+## 7. F6 平板自带拨号器 / 短信注入
+
+**怎么实现**：LSPosed 模块 `com.androidshare.nativedial`（作用域 `com.android.contacts` + `com.android.mms`），hook `TelecomManager.placeCall` 与 `SmsManager.sendTextMessage/sendMultipartTextMessage`，改投广播 `com.androidshare.action.NATIVE_DIAL` / `NATIVE_SMS` 给主 APK 的 `NativeDialReceiver` → `OP_DIAL`/`OP_SMS_SEND`。
+
+**存在Bug**：
+
+| 编号 | 现象 | 疑似原因 | 状态 |
+|---|---|---|---|
+| F6-B1 | 平板端**没有声音** | 音频上行未做（F5-B2），下行是否有声未实测 | 未修（界面部分已修，见下表） |
+| F6-B2 | 平板自带短信界面发送不触发 hook：点了「发送信息」后，手机短信库最新记录仍是旧的（21:01:21 那条收到的），**没有新发送条目** | 两条可疑：① 模块作用域没生效（见 F6-B4）；② `com.android.mms` 走的不是被 hook 的 `SmsManager.sendTextMessage` 重载 | 未修 |
+| F6-B3 | 平板自带拨号界面里选不到「安卓互联手机 SIM」 | ColorOS 把 `placeCall` 改投真实 SIM，注册 PhoneAccount 无用（`dumpsys telecom` 有证据） | 已定性：只能 hook，不能靠选卡项 |
+| F6-B4 | LSPosed 管理器里 `com.androidshare.nativedial` 的**作用域一个都没勾**（`com.android.contacts` / `com.android.mms` 均 `checked=false`），等于模块对谁都不注入 | 只改了 `/data/adb/lspd/config/modules_config.db` 的 `scope` 表，而管理器/LSPosed 服务读的是自己那份状态，改文件不等于生效 | **已修**：在 LSPosed 管理器→模块→该模块的作用域页里勾上 `com.android.contacts` 与 `com.android.mms`（勾选框在**最右侧** x≈2856，不是行左侧），核验两项均 `checked=true`；「启用模块」开关本来就是开着的 |
+| F6-B5 | 用 `/proc/<pid>/maps` 里 grep 模块包名判断"是否注入"不成立：勾选后 `com.android.mms`、`com.android.contacts` 仍是 0 | 现代 Android 用 InMemoryDexClassLoader，模块 dex 不以文件 mmap 形式出现在 maps | 已定性：**别再拿 maps 判断注入**，改用端到端行为或模块自身日志 |
+
+**已修复Bug**：
+
+| Bug效果 | Bug原因 | 修复部分 |
+|---|---|---|
+| 用自建 PhoneAccount 调 `TelecomManager.placeCall` 永远走真机 SIM | ColorOS 服务端改投 `com.android.phone/TelephonyConnectionService` | 放弃该路线，改 hook `placeCall` 本体 |
+| **平板自带拨号器拨出后界面秒退**（F6-B1 前半个症状） | 之前那次失败是**通信共享没开 + 7303 已断**，`OP_DIAL` 发不出去也没有会话可展示；不是 UI 层丢会话 | **实测已不复现**（2026-12-29 23:1x）：自带拨号盘输入 10086 → 点「拨号」→ 平板停在自家 `InCallActivity`「通话中 / 10086 / 00:17」，静音/免提/挂断齐全；同一时刻手机 `mCallState=2`，点平板「挂断」后手机回到 `mCallState=0`。即**自带拨号器打电话这条路已经端到端通了** |
+
+---
+
+## 8. F7 投屏
+
+**怎么实现**：手机 `ScreenCaptureService`（MediaProjection / SurfaceControl 采集）→ H264 编码 → TCP 7301 → 平板 `MirrorService` + `VideoDecoder` 渲染。双向信令：`OP_CAST_REQ(0x16)` 平板请求开始、`OP_CAST_OFFER(0x17)` 手机让平板先监听、`OP_CAST_STOP(0x18)` 停止。
+
+**存在Bug**：
+
+| 编号 | 现象 | 疑似原因 | 状态 |
+|---|---|---|---|
+| F7-B1 | 投屏中途出现「正在等待手机接入」，反复重连 | 自动重连与手动启动竞态：旧 socket 未彻底关闭，新连接被旧监听吃掉（**疑似**） | 未修 |
+| F7-B2 | 手机发起投屏，平板不会自动拉起接收 | 平板侧未响应 `OP_CAST_OFFER`，或 App 在后台起不来 Activity | 未修 |
+| F7-B3 | 平板拉取投屏，手机不开始采集 | `OP_CAST_REQ` 到达但 `requestCapture()` 被判"已在投屏"跳过（`AppState` 残留） | 未修 |
+
+**已修复Bug**：
+
+| Bug效果 | Bug原因 | 修复部分 |
+|---|---|---|
+| 停投屏后整条链路被清，通信共享一起"未连接" | `MirrorService.stopAll()` / `ScreenCaptureService.stopAll()` 调了 `AppState.clearLink()` | 只清自己那层（`receiving/mirroring`、`casting` + `refHeld` detach） |
+| 平板拉投屏无反应、手机发起平板不接 | 只有单向信令 | 新增 0x16/0x17/0x18；`onCastClick` 按角色先 OFFER 再 REQ；判"停止接收"只看 `AppState.mirroring` |
+
+---
+
+## 9. F8 网络共享
+
+**怎么实现**：软 AP（手机当 AP）+ 手机侧自补 NAT（`iptables` MASQUERADE），平板默认路由走 AP 网段。VpnService/TCP 栈为备选方案（Wi-Fi Direct 在 shell 层不可行，已证伪）。
+
+**存在Bug**：
+
+| 编号 | 现象 | 疑似原因 | 状态 |
+|---|---|---|---|
+| F8-B1 | 平板连上后上网偶发不通 | NAT 规则随 AP 重建丢失 | 未修（与 F4-B1 同源） |
+| F8-B2 | 平板 `Metered hint: true` 导致系统限制后台流量 | 同 F4-B3 | 未修 |
+
+**已修复Bug**：暂无。
+
+---
+
+## 10. F9 文件互传
+
+**怎么实现**：`FileMsg` 复用 7303：`OP_FILE_LIST(0x31)` / `LIST_R(0x32)` / `GET(0x33)` / `PUT(0x34)` / `CHUNK(0x35)` / `END(0x36)` / `MKDIR(0x37)` / `DEL(0x38)` / `RENAME(0x39)` / `ROOTS(0x3A)` / `ROOTS_R(0x3B)`，`CHUNK_SIZE=64KB`。UI：`FileManagerActivity` 双栏（左=本机/平板，右=对端/手机），仿 x-plore，浮动窗尺寸对齐投屏窗（`Theme.AndroidShare.Window` + `bg_window.xml`）。
+
+**UI 形态（照用户 22.jpg / 12.jpg 大样图，2026-12-30 定稿）**：小窗、可拖动（拖标题行 `fm_header`，改 `window.attributes.x/y`）；**焦点栏放大 `weight=1.70`、另一栏收到 `0.34` 并只留一行 `▸ 手机：/storage/…` 摘要**；`上级 / 刷新 / 新建 / 重命名 / 复制→ / 移动→ / 删除` **全部集中在两栏中间的那一条**（`mid_ops`），作用对象是当前放大的那栏；`复制→ / ←复制` 的箭头随焦点自动换向。
+
+**存在Bug**：
+
+| 编号 | 现象 | 疑似原因 | 状态 |
+|---|---|---|---|
+| F9-B1 | 真机验证 | —— | **已跑通**（见已修复Bug F9-B1） |
+| F9-B2 | 手机侧写 `Android/data` 等受限目录可能被拒 | MANAGE_EXTERNAL_STORAGE 覆盖范围 | 未验证（本轮只测了 `/storage/emulated/0` 根与 `Download`、`.DataStorage`） |
+| F9-B3 | 目标栏停在「位置」层时点复制只弹「另一栏还没进入具体目录」 | `destDir` 直接取 `to.dir`，为 null 就拒绝 | **已修**：`to.dir ?: to.items.firstOrNull()?.path`，自动落到对面第一个卷 |
+
+**已修复Bug**：
+
+| 编号 | 现象 | 原因 | 修复 |
+|---|---|---|---|
+| F9-B1 | 平板进「内部存储」后面包屑变成 `/ storage emulated 0`、列表全空、`等待回执超时 5000ms` | `FileMsg.encodeList` 的 `var size = 6` 漏算 path 字段 → 任何非空路径都 `BufferOverflowException` → 手机不回包 | `size = 7 + path 字节数`；`encodeRename` 同病（`alloc(5+…)` → `7+…`）。修后手机日志 `回根`/`远端列表 … 267 条` 正常 |
+| F9-B3 | 同上表 | 见上表 | 见上表 |
+| F9-B4 | 外部新拷进来的文件永远刷不出来（点当前层面包屑无反应） | 面包屑「当前层」按设计不可点，等于没有刷新入口 | 当前层也绑定 `open()`（=重载），另加中缝「刷新」按钮 |
+| F9-B5 | 收窄的那栏只有一行「位置」，完全看不出它在哪；且收起来后没有可点的条目 → 焦点切得过去切不回来 | `summary` 只写 `p.note`；`list` GONE 后整栏无点击目标 | 摘要改 `▸ 手机：/storage/emulated/0/Download`（根层报「卷名（路径）」）；`container / summary / title` 都挂 `setActive(p)` |
+| F9-B6 | 手机上看到两条 `ROOTS` 请求 | `onCreate` 发一次，`onResume` 见 `right.items` 仍空又发一次 | 加 `rootsLoading` 标记，`onResume` 只在非在飞时重取 |
+| F9-B7 | 重命名后名字变 `新名+旧名` | 输入框光标停在末尾，用户输入是追加 | `setSelection(0, len)` 全选原名，输入即替换 |
+
+---
+
+## 11. F11 系统集成（本轮最大事故）
+
+**怎么实现**：Magisk 模块把 APK 放进 `/system/priv-app/AndroidShare/` 并配 `system/etc/permissions/privapp-permissions-com.androidshare.xml`。
+
+**存在Bug**：
+
+| 编号 | 现象 | 疑似原因 | 状态 |
+|---|---|---|---|
+| F11-B1 | 手机重启后卡开机动画，adb 能连但 `sys.boot_completed` 空、`zygote=restarting` | — | **已修**，见下表 |
+| F11-B2 | 白名单两份内容不一致（手机缺 `MODIFY_PHONE_STATE`/`REGISTER_SIM_SUBSCRIPTION`，平板缺 `CAPTURE_AUDIO_OUTPUT`） | 手工维护 | 已补齐，**以后新增权限必须两份都补** |
+
+**已修复Bug**：
+
+| Bug效果 | Bug原因 | 修复部分 |
+|---|---|---|
+| 红魔重启卡开机动画（system_server 连崩 4 次，`AppIdPermissionPolicy.onSystemReady` 抛 `Signature\|privileged permissions not in privileged permission allowlist`） | APK 请求的 sig\|priv 权限没在 allowlist 列全 | 补全手机白名单（`MODIFY_PHONE_STATE`、`REGISTER_SIM_SUBSCRIPTION`）+ 平板补 `CAPTURE_AUDIO_OUTPUT`/`CAPTURE_VOICE_COMMUNICATION_OUTPUT`/`MODIFY_AUDIO_ROUTING` 等 |
+| 卡动画后 App「整个没装」（`pm list packages` 里没有） | Magisk 检测 bootloop 进 Safe mode，给 `/data/adb/modules/*/disable` 每个模块打标记，priv-app 不挂载 | `rm -f /data/adb/modules/*/disable` 解除 → `rm -rf /data/system/package_cache/* /data/resource-cache/*` → reboot，无需 TWRP |
+| 红魔首页闪退 `InflateException … Failed to resolve attribute at index 4` | 包缓存/资源缓存陈旧 | 清两处缓存 + `<TextView>` 显式 `textAppearance`、`forceDarkAllowed=false` 兜底 |
+
+**教训**：priv-app 白名单不是"够用就行"，是"请求了就必须列"。以后改 `AndroidManifest` 加权限，先想这一步。
+
+---
+
+## 12. 待验证清单（下次按顺序过）
+
+1. F4-B1 软 AP 自愈改完 → 手机点「建立连接」→ 平板连上 → 两端 `AppState.connected=true`。
+2. F9 文件互传：平板右栏列出手机根目录 → 拉一个小文件 → 推一个 APK 到手机。
+3. F7 投屏双向（先手机发起，再平板拉取），观察是否还出现「正在等待手机接入」。
+4. F6-B1 自带拨号器拨 10086（**不是 10000**），看界面是否不再秒退、是否有声音。
+5. F6-B2 自带短信发送是否触发 hook。
+6. F5-B1 连上后 SIM 信息是否非空（运营商 `CMCC`、信号 level）。
+7. F2-B1 配对记录去重。
+
+---
+
+## 13. 更新记录
+
+### 2026-12-29 23:30（本轮：重新实测 + 挖到两处硬阻断）
+
+**结论先说**：**平板用自带拨号器打电话，已经端到端通了**；短信还不通；网络共享仍被 root 卡住。
+
+**正向实测（可复现路径）**
+1. 手机软 AP 在跑：`dumpsys wifi` 里 `mApInterfaceName: wlan2`、`ssid = "ASf8076f"`、`ip 10.94.52.155/24`；平板 `cmd wifi status` → `Wifi is connected to "ASf8076f"`、`IP 10.94.52.202`。
+2. 7303 建链：手机 `netstat -ltn` 有 `[::]:7303 LISTEN` 且 `ESTABLISHED ::ffff:10.94.52.15:7303 ::ffff:10.94.52.2:xxxxx`；日志 `AndroidShareSrvSvc: 平板接入：10.94.52.202:xxxxx，推送 SIM/信号`。
+3. 平板确认拿到手机 SIM：自带拨号盘顶部「中国移动的通话详情」，短信编辑页标「中国移动」。
+4. **自带拨号器拨号**：`am start -a android.intent.action.DIAL -d tel:10086` → 点「拨号」→ 平板焦点变 `com.androidshare/.home.dialer.InCallActivity`，界面「通话中 / 10086 / 00:17」+ 静音/免提/挂断；同时手机 `mCallState=2`。点挂断后 `mCallState=0`。**界面不再秒退。**
+5. ⚠️ 前置条件：**必须先点首页「通信共享」卡片把它打开**。不打开时卡片只显示「通道已就绪 · 点此开启」，此时拨号必然失败（`am start -a CALL` 连界面都不出，焦点还留在首页）。之前"拨号秒退"就是在这个前提下测的。
+
+**两条硬阻断（本轮挖到底，均未解决）**
+- **B1 · App 内 su 一律 `Permission denied`**（手机侧）。链路：`SoftApHostService.startAp` → `suOnce` → 无论走 `su` 还是 `/debug_ramdisk/su` 都返回 18 字节 `Permission denied`。查证顺序：包 uid 用 `cmd package list packages -U` 复核确为 **10553**（`dumpsys` 里那个 `uid=10553 … prot=signature` 是权限声明，别看错成包 uid）；`magisk --sqlite "select * from policies"` 里 `10553` 已是 `policy=1`(allow)；把策略改 `2`(prompt) 后触发，**Magisk 一步弹框都没有**；`dmesg` 里**没有任何 magisk 相关的 avc denied**（进程域是 `u:r:priv_app:s0`）。结论：`magisk --sqlite` 是 applet 直接开库，**改的不等于 magiskd 内存里那份策略**；而 magiskd 只认自己内存那份，重启它 = 重启设备（平台禁止）。→ 结果是 `iptables`/`ip_forward` 那套 NAT 与热点自愈全部落空（日志满屏 `AndroidShareRoot: root 命令无输出：iptables …`）。
+  - 副证：`cmd wifi start-softap` 现在对 **uid 2000(shell)** 也抛 `SecurityException: Uid 2000 does not have access to start-softap`，所以也不能靠 adb 代开。
+  - 现在那个热点其实是 **tethering 服务** 起的：`dumpsys wifi` 的 `CMD_SET_AP … WorkSource{1073 com.android.networkstack.tethering}`、`num SoftApManagers:1`。
+- **B2 · 平板侧 `as.log` 22:58 后停写**（见 F5-B3）。App 活着、界面在跳，但日志一行不写，导致平板侧任何排障都没有证据，必须优先修。
+
+**LSPosed 侧新事实（重要，别走回头路）**
+- 管理器里本模块 `com.androidshare.nativedial` 原来**作用域一个都没勾**（`checked=false`），db 的 `scope` 表有记录但服务端不认。已在管理器勾上 `com.android.contacts`、`com.android.mms`（勾选框在**最右侧** x≈2856），核验 `checked=true`。
+- **`/proc/<pid>/maps` grep 模块名不能用来判断注入**（现代 Android 用 InMemoryDexClassLoader，dex 不落 mmap）。曾据此误判"legacy 模块全废"，已撤销该结论。
+
+**还没做**
+- 短信（F6-B2）：勾完作用域后重试，手机短信库仍无新发送条目。
+- 平板下行声音（F6-B1 后半）、投屏（F7-B1/B2/B3）、文件互传（F9）、热点随机化（F10）。
+
+### 2026-12-29 22:40
+- **新建本日志**。
+- 关键进展：BLE 重新配对**跑通**。手机 `client connectGatt 已发起` → 服务发现 OK → 订阅 RSP；平板 `server 连接事件` → 收到 11 片写请求；两端显示同一配对码 `185 894`，平板点「确认」后两端均提示配对完成，右列出现「手机·NX809J / 平板·Pad 6 未连接」+「建立连接」。
+- 定位到**配对失败的真正原因**：不是代码，是自动化点击落点错（点到了对话框标题下方空白）。取坐标一律用 `uiautomator dump` 的 `bounds` 中心。
+- 新发现 bug：F3-B1/B2（建连点击无可见反馈、对端未弹框；平板随后狂刷 `addNetworkSuggestions 3 条` 与 `Cannot find network AS-*`）、F4-B1（手机 `num SoftApManagers:0`，软 AP 根本没起，`AppState.apUp` 与真实状态脱节）、F2-B1（配对记录两条重复）。
+
+### 2026-12-29 23:55（本轮：投屏常驻响应 + 文件互传照 x-plore 重做 + 链路判死放宽）
+
+**这一轮修掉的根因（每条都有真机证据）**
+
+1. **F7-B1/B2 · 平板点投屏，手机完全没反应**（已修）
+   - 根因：`OP_CAST_REQ / OP_CAST_OFFER / OP_CAST_STOP` 的处理挂在 `HomeActivity` 注册的 Listener 上。手机端只有 `LinkServerService` 在跑、首页不在栈里时**没有任何人处理这三帧**——日志只留下 `AndroidShareCall: 对端请求投屏` 一行，之后静默。
+   - 修法：新增 `app/home/.../home/cast/CastAgent.kt`，在 `ShareApp.onCreate` 里 `CallBus.addListener` 常驻注册。手机侧收到请求 → 高优先级通知 + 拉首页（带 `EXTRA_CAST_REQ`）；平板侧收到 OFFER → 直接起 `SoftApClient` + `MirrorService`，不等界面。
+   - 实测：平板点「投屏」→ 手机**自动弹录屏授权**（日志 `申请采集：host=10.94.52.138 权限完整=true` → `弹录屏授权框` → `录屏授权通过，起采集服务`）→ 手机连平板 7301（`已连接 10.94.52.138:7301`）→ 平板右侧浮窗**出画面**。
+
+2. **F5-B3 · 平板"一会儿已连接、一会儿未连接"**（已修）
+   - 根因一：`CshrConn` 12s 判死 = 只丢 6 个心跳就杀链路，平板 Wi-Fi 省电/信道忙时常态超限。
+   - 根因二：平板侧没有压住 Wi-Fi 省电。
+   - 修法：`DEAD_MS` 12s → **30s**；`LinkService.onCreate` 持 `WIFI_MODE_FULL_HIGH_PERF` 锁（manifest 补 `WAKE_LOCK`），`onDestroy` 释放。
+
+3. **F3-B1 · 「建立连接」点下去对方没弹框**（定位手段已就位）
+   - 挖到的真实现场：平板发出 `REQ 88B`，手机确实收到 5 片写请求（`20B×4+17B`），但 `PacketAssembler` 在最后一片才拼出 1 包，手机端 `ConsentRunner` 没走后续。
+   - 已加的观测点（`BlePair.deliver` / `ConsentRunner.serveOnce`）：`投递 NB → 拼出 N 包（首4=41 53 50 41）`、`应答待命：开 GATT server 等 REQ`、`应答 GATT 已开`、`应答通道收到包 type=… NB`、`REQ 解析失败…`。全部改走 FileLog（原先这些只在 logcat，而这台机器 logcat 读不出来）。
+   - 状态：**未修完**，下一轮按上面日志直接判「type 不对 / parseReq 失败 / readPacket 拿到的是别的包」。
+
+4. **F9 · 文件互传界面照 x-plore 大样图重做**（已完成并真机验证）
+   - 布局重写：标题行（← / 文件互传 / 平板 ⇄ 手机 / 关闭）+ 两栏各「栏名 + 面包屑 HorizontalScrollView + 列表 + 竖排操作条」+ 底部状态行。
+   - 行视图 `[彩色竖线(3dp, MATCH_PARENT) | 图标 | 名称+大小·日期 | 选中勾]`；竖线目录用 accent、文件用次级色。
+   - 面包屑按 `/` 分段生成可点胶囊，当前层不可点。
+   - 窗口：`0.60 × 0.62`，`Gravity.START|CENTER_VERTICAL` + 12dp 左边距 —— **左对齐是为了避开贴右边缘的投屏浮窗**（居中时标题右边的「平板 ⇄ 手机 / 关闭」会被投屏窗压住）。
+   - **新挖到的坑（已修）**：行视图里设了 `isClickable=true / isFocusable=true`，行自己吃掉触摸 → ListView 的 `OnItemClickListener` 永不触发，表现是「点条目毫无反应、也不报错」。去掉这两行即可。
+   - 真机验证：`/storage/emulated/0/Download/Browser` 下三个 APK 正常列出（`3.6 MB · 12-27 14:26`），点第一个出现**蓝色勾** + 行底色 + 底部 `手机：/storage 已选: app-1.2.9.apk`。
+
+5. **F6 · 平板自带拨号器改投**（复核）
+   - 本轮误点触发过一次：平板日志 `AndroidShareNative: 自带拨号器改投：***8611` → 手机 `收到拨号请求 1008611` → `本地拨号结果 ok=true` → 平板 `InCallActivity` 显示「通话中 1008611」。改投路径本身没问题。
+
+**本轮仍未解决（下一轮直接接手）**
+- F3-B1 建连请求在应答端丢包（有日志了，见上）。
+- F6-B1 平板下行通话声音：手机侧 `通话音频采集已挂上状态监听 / 采集源 3 可用 / 通话音频采集中` 都出现过，平板侧播放链路**未验证**。
+- F8 网络共享仍被「App 内 su 拿不到 root」卡住（手机侧满屏 `root 命令无输出：iptables …`）。
+- 投屏重连后是否会停在「正在等待手机接入」：本轮只验了首连，重连竞态未复测。
+
+---
+
+### 2026-12-30 00:45（本轮：文件互传「手机端拉不起来」彻底修好 + 小窗 UI 按 22/12 大样图定稿）
+
+**一句话结论**：手机目录列不出来是两个字节级 bug（`encodeList` / `encodeRename` 的 `alloc` 少算 path 字段 → `BufferOverflowException` → 手机不回包 → 平板 5s 超时）。修掉之后 `远端列表 /storage/emulated/0 → 267 条`，双向搬运都实测通过。
+
+**1. F9-B1 · 手机端目录拉不起来（已修，根因在协议编码）**
+- 现场：平板面包屑变 `/ storage emulated 0`、列表空、`等待回执超时 5000ms`。
+- 手机侧 `as.log` 直接给答案：`文件请求 op=0x31 24B` 紧接 `请求处理失败 | BufferOverflowException: null`。
+- 根因：`FileMsg.encodeList` 里 `var size = 6`，实际字段是 `op(1)+reqId(2)+pathLen(2)+path+count(2)`，**漏了 path 本身的字节**。任何非空路径都溢出，而根「位置」请求 path 为空所以能过 → 表现出来就是「根出来了，一指就炸」。
+- 修法：`size = 7 + path.toByteArray(UTF_8).size`。同一类错误的 `encodeRename`（`alloc(5+…)` 应为 `7+…`）一并改。
+- 实测：`远端列表 /storage/emulated/0 → 规范 /storage/emulated/0，267 条`；`op=0x31` 不再报失败。
+
+**2. 双向搬运真机验证（这是本轮唯一要的结论）**
+- 平板 → 手机：Download 里 `as_pad_test.txt`（`hello-from-pad-5678`）→「复制 →」→ 手机 `收到文件 as_pad_test.txt 20/20 字节 ok=true`，手机端 `cat` 内容一致。
+- 手机 → 平板：`.DataStorage/Screenshot_2026-12-27-…jpg`（119286 字节）→「← 复制」→ 手机 `文件请求 op=0x33 108B` / `已发送 … 119286 字节` → 平板 `Download` 下落地同名文件 119286 字节。
+- 重命名：本地改名成功（文件真的换了名字），验证命令条不是摆设。
+
+**3. F9 UI 按 22.jpg / 12.jpg 定稿（已真机截图验收）**
+- 焦点栏 `weight=1.70`、另一栏 `0.34`：截图里放大栏宽松，收窄栏正好放一行 `▸ 手机：内部存储（/storage/em…`。
+- 命令条从「每栏各一条」搬到两栏中间（`mid_ops`），并加「刷新」：`上级 / 刷新 / 新建 / 重命名 / 复制→ / 移动→ / 删除`。
+- 箭头随焦点换向（`复制 →` ⇄ `← 复制`），避免从手机往平板搬时箭头指反。
+- 拖动把手 = 标题行 `fm_header`，拖的是 `window.attributes.x/y`（不是 translation，否则触摸区域不跟着走）。
+
+**4. 本轮顺手修掉的交互漏洞**
+- F9-B3 目标栏停在「位置」层 → 复制直接落空。改成自动落到对面第一个卷（`to.dir ?: to.items.firstOrNull()?.path`）。
+- F9-B4 没有刷新入口（当前层面包屑不可点）→ 当前层也绑定重载 + 中缝加「刷新」。
+- F9-B5 收窄栏只剩「位置」且点不到 → 摘要写真实路径；`container/summary/title` 都可点回焦点。
+- F9-B6 两条 ROOTS → `rootsLoading` 去重。
+- F9-B7 重命名变「新名+旧名」→ 输入框全选原名。
+
+**5. 调试方法论（下一轮省时间）**
+- 这个窗口是独立 `FileManagerActivity`，装包后 `uiautomator dump` 有时抓不到内容（返回 14424B = 首页）。**点击坐标一律按设备像素算（2944×1840），截图看着的坐标要 ×2.39**，否则会点进左边那栏的条目里，现象是「点右栏却进了左栏目录」。
+- 给 `transfer` / `goUp` 各加了一行 `搬运 … 源=… → 目标栏=… dir=…` / `上级 active=… atRoots=… dir=…`，现在每条动作都有据可查。
+
+**仍未解决**：F9-B2（`Android/data` 等受限目录写权限未测）、F3-B1（建连丢包老问题，本轮链路自动恢复所以未复现）、F6-B1（平板下行通话声音）、F8（网络共享 root）。
+
+---
+
+### 2026-12-30 01:10（本轮：窗口尺寸对齐投屏窗 + 建连链路四处硬伤）
+
+**一句话结论**：这一轮真正解决的是"连接不稳定 / 点了没反应"的根因——四处都在链路上，不在 UI 上：BLE 广播空转、过期配对记录、应答通道无超时、目标地址是残留脏值。修完之后平板 → 手机建连一次成功，`会话认证通过` + `远端 SIM slot=0 state=5 运营商=CMCC 号=183****3503`；文件互传窗与投屏窗同尺寸（714×1709 vs 697×1718）。
+
+**1. 文件互传窗 = 投屏窗尺寸（F9-B8，已修）**
+- 实现：`applyWindowSize` 不再用 0.58 比例、也不再按 `H-2×(状态栏+8dp)` 夹高度；改成照投屏 `panelDims` 的口径：`bodyH = 可用高 - 标题 - 底栏 - 6dp`，`winW = bodyH × 0.4524（1216/2688） + pad×2`。
+- 结果：`窗口尺寸 714×1709`，投屏窗实测 697×1718，两者并排同量级、互不重叠。
+
+**2. F3-B1 · 建连"点了没反应"（真正的根因，已修）**
+
+四处独立故障叠在一起：
+
+| 现象 | 原因 | 修复 |
+|---|---|---|
+| 手机点「开启广播」后平板扫描 0 台 | `startBeacon` 只要 `server != null` 就 `return true`，广播其实早已停掉 | 复用 server 时检查 `advertising`，false 就重新 `startAdvertising`；`ALREADY_STARTED(3)` 按成功处理 |
+| 手机收到 REQ 却「签名对不上」静默丢弃 | 平板 store 里留着同型号旧记录（peerId 不同、pairKey 已作废），用户点到它必然验签失败 | 新增 `PKT_STALE`：应答端验签失败回 STALE；发起端收到即删本机过期记录并提示重配；`PairStore.save` 顺带清掉「名字+版本+平台+内核」四项全同的旧记录 |
+| 一次请求没人点，之后再也连不上 | 应答侧 `return@Thread` 后读线程退出、不重挂，后续 REQ 写进死链路（日志只剩「路由 type=33」，再无「应答通道收到包」） | 弹框后 `CountDownLatch.await(120s)`，超时就关链路 + `serveOnce` 重挂 |
+| 平板连上热点仍显示「未连接」，日志死连 192.168.3.1 | `settings.host` 是上一张网络的残留；`LinkService` 只在 `link == null` 时用新地址，旧链路自带无限重连 | 地址一变就 `stopAll` + 重建；并新增 BLE 侧地址传递（见 3） |
+
+**3. 软 AP 网络拿不到默认路由 → 平板不知道该连谁（已修）**
+- 现场：平板 `ip route` 只有 `10.94.52.0/24 dev wlan0`，**没有默认路由**（热点无外网，Android 不给 default route），`NetRoute.defaultGateway` 返回空 → 平板永远不发起连接。
+- 修法三条一起：
+  1. `AppState.apIp`：热点就绪时记下软 AP 地址；
+  2. 手机 `ipProvider` 只报 `apIp`（以前遍历 `wlan*` 会报上游 wlan0 的 192.168.3.x，对端根本到不了）；
+  3. **ACCEPT 包里直接带热点地址**：`nonce(8) | len(1) | ip`，应答端等 `apIp` 就位（最多 12s）再回；发起端拿到就用它连 7303，网关只作兜底。
+- 实测链：`ACCEPT 里带的地址：10.94.52.155` → `链路启动 → 10.94.52.155:7303` → `已连接` → `会话认证通过` → `远端 SIM slot=0 state=5 运营商=CMCC 号=183****3503` / `远端信号 level=4 -61dBm`。
+
+**4. 投屏（复测通过）**
+- 平板点投屏 → 手机 `申请采集 host=10.94.52.232` → `录屏授权通过，起采集服务 → 10.94.52.232:7301` → 平板右侧浮窗实时显示手机画面。首连正常；中途重连竞态仍未复测。
+
+**5. 文件互传 UI 三条（用户本轮要求，逐条验证）**
+- 窗口尺寸：714×1709，与投屏窗一致（见 1）。
+- 收窄栏 90° 竖排：浏览手机时平板栏收窄，竖排显示 `内部共享存储空间 (/storage/emulated/0)`；切到平板时手机栏竖排 `内部存储 (/storage/emulated/0)`，命令条移到中缝且箭头换向（`复制 →`）。
+- 最小化：标题行 `—` → 高度 110，只剩标题条，首页完整可点（`文件互传 最小化 高度=110`）；`▢` 展开回 1709。
+- 窗外可操作：`FLAG_NOT_TOUCH_MODAL + FLAG_NOT_FOCUSABLE`（只加前者在 ColorOS 上无效）。
+
+**调试要点（下一轮省时间）**
+- 平板截图 1280 宽对 2944 设备像素，点击坐标要 ×2.3；按钮 bounds 每次重排都变，点前先 dump。
+- 手机端 `am start` 把 task 带到前台时，若栈顶是别的 Activity，Home 的 `onResume` 不跑，`pendingAsk` 补弹不会发生 → 建连前先确认手机停在首页。
+- 装包必断链；但 `settings.wantChannel` + 正确 `settings.host` 会让平板自动重连（本轮装包后自动 `会话认证通过` 恢复两次）。
+
+**仍未解决**：F6-B1（平板下行通话声音）、F8（网络共享 root）、F3 中途重连竞态、F9-B2（受限目录写权限）。
+

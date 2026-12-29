@@ -672,6 +672,10 @@ class MirrorService : Service() {
         }
 
         override fun onClientDisconnected(reason: String) {
+            // 断之前是不是已经在放画面了：是的话这一轮多半只是链路抖了一下
+            // （平板 Wi-Fi 被系统切走再切回来、手机侧重连），马上盖上"正在等待手机接入"
+            // 就等于告诉用户"断了"，画面还会闪一下。
+            val wasWatching = AppState.mirroring
             AppState.connected = false
             AppState.receiving = false
             AppState.mirroring = false
@@ -679,7 +683,14 @@ class MirrorService : Service() {
             Log.w(TAG, "断开：$reason")
             main.post {
                 updateNotification("断开：$reason，等重连")
-                showWaiting(true)
+                if (wasWatching) {
+                    // 有画过：留最后一帧，4 秒内没重连上再盖等待层
+                    main.postDelayed({
+                        if (!AppState.connected) showWaiting(true)
+                    }, 4000)
+                } else {
+                    showWaiting(true)
+                }
             }
             // 画面停在最后一帧不清屏，但等待层要重新盖上，免得让人以为还在投
         }
@@ -732,7 +743,14 @@ class MirrorService : Service() {
                         append("SIM ").append(v.carrier.ifBlank { "(无运营商)" })
                         append(" 信号").append(v.signalLevel).append("/4")
                     }
-                    Log.i(TAG, AppState.simText)
+                    AppState.simIccid = v.iccid
+                    AppState.simImsi = v.imsi
+                    AppState.simMcc = v.mcc
+                    AppState.simMnc = v.mnc
+                    Log.i(TAG, AppState.simText +
+                            " plmn=" + v.mcc + v.mnc +
+                            " iccid=" + (if (v.iccid.isEmpty()) "(无)" else "有") +
+                            " imsi=" + (if (v.imsi.isEmpty()) "(无)" else "有"))
                 }
 
                 ShareMsg.OP_CALL -> {
@@ -756,6 +774,7 @@ class MirrorService : Service() {
 
     private fun stopAll(reason: String) {
         Log.i(TAG, "停止投屏：$reason")
+        val wasWatching = AppState.mirroring || AppState.receiving
         hideBubble()
         root?.let { runCatching { wm.removeView(it) } }
         root = null
@@ -766,7 +785,22 @@ class MirrorService : Service() {
         titleLabel = null
         server?.stop()
         server = null
-        AppState.clearLink()
+        // 只清"我在收画面"这一层，绝不 clearLink()：
+        // 通信共享链路是另一条连接，投屏停掉跟它没关系。以前这里整把清掉，
+        // 于是平板上的投屏服务一停（空闲、切后台被收），首页立刻从"已连接"
+        // 掉成"未连接"，而手机那头明明还连着——两端状态就是这么打起来的。
+        AppState.receiving = false
+        AppState.mirroring = false
+
+        // 告诉手机侧"这轮别推了"。以前这里只是自己收摊：手机上的 ScreenCaptureService
+        // 还在采集编码，用户看到的是"平板窗口都关了，手机状态栏还挂着正在投屏"，
+        // 而且它继续往一个没人听的端口发流，白耗电。
+        if (wasWatching) {
+            val seq = (System.currentTimeMillis() and 0xFF).toInt()
+            runCatching {
+                TunnelBus.sender?.invoke(CshrFrame.DATA, ShareMsg.encodeCast(ShareMsg.OP_CAST_STOP, seq))
+            }.onFailure { Log.w(TAG, "发停投屏信令失败：${it.message}") }
+        }
     }
 
     override fun onDestroy() {

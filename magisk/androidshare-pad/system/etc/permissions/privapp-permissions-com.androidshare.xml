@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  平板特权白名单。
+
+  REGISTER_SIM_SUBSCRIPTION 是关键：没有它，注册带 CAPABILITY_SIM_SUBSCRIPTION 的
+  电话账号会被 Telecom 直接拒，报
+  "Neither user ... nor current process has android.permission.REGISTER_SIM_SUBSCRIPTION"，
+  自带拨号器的「选择 SIM」里就永远看不到「安卓互联」。
+  MODIFY_PHONE_STATE 一起放行：账号启用/停用、通话状态里还要用到它。
+-->
+<permissions>
+    <privapp-permissions package="com.androidshare">
+        <permission name="android.permission.REGISTER_SIM_SUBSCRIPTION" />
+        <permission name="android.permission.MODIFY_PHONE_STATE" />
+        <permission name="android.permission.READ_PHONE_STATE" />
+        <permission name="android.permission.CALL_PHONE" />
+        <permission name="android.permission.SEND_SMS" />
+        <permission name="android.permission.RECEIVE_SMS" />
+        <permission name="android.permission.READ_SMS" />
+        <permission name="android.permission.ANSWER_PHONE_CALLS" />
+        <permission name="android.permission.MODIFY_AUDIO_ROUTING" />
+        <permission name="android.permission.MODIFY_AUDIO_SETTINGS" />
+        <!-- 通话音频采集：APK 里有这两条 uses-permission，缺了同样要整包被拒 -->
+        <permission name="android.permission.CAPTURE_AUDIO_OUTPUT" />
+        <permission name="android.permission.CAPTURE_VOICE_COMMUNICATION_OUTPUT" />
+        <!--
+          文件互传：左栏要能翻遍本机的内部存储、SD 卡与 U 盘，
+          光靠 READ_EXTERNAL_STORAGE 在 Android 11+ 只能看到媒体与 Download。
+        -->
+        <permission name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+    </privapp-permissions>
+</permissions>

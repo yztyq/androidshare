@@ -153,11 +153,11 @@ class CshrConn(
 
     private fun reportClosed(reason: String) {
         if (closedReported.compareAndSet(false, true)) {
-            Log.i(TAG, "连接关闭：$reason")
+            CshrLog.i(TAG, "连接关闭：$reason")
             try {
                 listener.onClosed(reason)
             } catch (e: Exception) {
-                Log.w(TAG, "onClosed 回调异常：$e")
+                CshrLog.w(TAG, "onClosed 回调异常：$e")
             }
         }
     }
@@ -208,7 +208,7 @@ class CshrConn(
             }
             true
         } catch (e: IOException) {
-            Log.w(TAG, "写失败：${e.message}")
+            CshrLog.w(TAG, "写失败：${e.message}")
             close("写失败")
             false
         }
@@ -256,7 +256,7 @@ class CshrConn(
                 }
             } catch (e: Exception) {
                 if (alive.get()) {
-                    Log.i(TAG, "读循环结束：${e.message}")
+                    CshrLog.i(TAG, "读循环结束：${e.message}")
                     close("读循环结束")
                 }
             }
@@ -310,7 +310,7 @@ class CshrConn(
     private fun reject(why: String) {
         stats.rejectedFrames++
         stats.authFailures++
-        Log.w(TAG, "拒绝帧：$why")
+        CshrLog.w(TAG, "拒绝帧：$why")
         sendErrorNow(CshrFrame.E_DECRYPT, why)
         close("完整性校验失败：$why")
     }
@@ -335,7 +335,7 @@ class CshrConn(
 
     private fun parseHello(payload: ByteArray): Triple<ByteArray, Int, String>? {
         if (payload.size < 26) {
-            Log.w(TAG, "HELLO 载荷不足 ${payload.size} 字节")
+            CshrLog.w(TAG, "HELLO 载荷不足 ${payload.size} 字节")
             return null
         }
         val b = java.nio.ByteBuffer.wrap(payload).order(java.nio.ByteOrder.LITTLE_ENDIAN)
@@ -355,21 +355,21 @@ class CshrConn(
         peerNonce = nonce
         peerName = parsed.third
 
-        Log.i(TAG, "对端 HELLO：${parsed.third} caps=0x%08X nonce=%d字节".format(peerCaps, nonce.size))
+        CshrLog.i(TAG, "对端 HELLO：${parsed.third} caps=0x%08X nonce=%d字节".format(peerCaps, nonce.size))
         try {
             listener.onPeerHello(parsed.third, peerCaps)
         } catch (e: Exception) {
-            Log.w(TAG, "onPeerHello 回调异常：$e")
+            CshrLog.w(TAG, "onPeerHello 回调异常：$e")
         }
 
         val p = psk
         if (p == null) {
-            Log.i(TAG, "本端未配置 PSK，按明文会话继续")
+            CshrLog.i(TAG, "本端未配置 PSK，按明文会话继续")
             markEstablished()
             return
         }
         if ((peerCaps and Auth.CAP_AUTH) == 0) {
-            Log.w(TAG, "对端不支持会话认证（caps=0x%08X），按明文继续".format(peerCaps))
+            CshrLog.w(TAG, "对端不支持会话认证（caps=0x%08X），按明文继续".format(peerCaps))
             markEstablished()
             return
         }
@@ -377,9 +377,9 @@ class CshrConn(
         if (role == Auth.ROLE_CLIENT) {
             val proof = Auth.proof(p, localNonce, nonce, deviceName, parsed.third, Auth.ROLE_CLIENT)
             sendControl(CshrFrame.PAIR_REQ, proof)
-            Log.i(TAG, "已发 PAIR_REQ，等待服务端 proof")
+            CshrLog.i(TAG, "已发 PAIR_REQ，等待服务端 proof")
         } else {
-            Log.i(TAG, "等待对端 PAIR_REQ")
+            CshrLog.i(TAG, "等待对端 PAIR_REQ")
         }
     }
 
@@ -400,7 +400,7 @@ class CshrConn(
         val expect = Auth.proof(p, pn, localNonce, peerName ?: "", deviceName, Auth.ROLE_CLIENT)
         if (!Auth.verify(expect, payload)) {
             stats.authFailures++
-            Log.w(TAG, "客户端 proof 校验失败")
+            CshrLog.w(TAG, "客户端 proof 校验失败")
             sendErrorNow(CshrFrame.E_DECRYPT, "客户端 proof 校验失败")
             close("客户端认证失败")
             return
@@ -409,7 +409,7 @@ class CshrConn(
         sessionKey = Auth.sessionKey(p, nonceClient = pn, nonceServer = localNonce)
         val self = Auth.proof(p, localNonce, pn, deviceName, peerName ?: "", Auth.ROLE_SERVER)
         sendControl(CshrFrame.PAIR_RESP, self)
-        Log.i(TAG, "客户端认证通过，已回 PAIR_RESP")
+        CshrLog.i(TAG, "客户端认证通过，已回 PAIR_RESP")
         markEstablished()
     }
 
@@ -428,25 +428,25 @@ class CshrConn(
         val expect = Auth.proof(p, pn, localNonce, peerName ?: "", deviceName, Auth.ROLE_SERVER)
         if (!Auth.verify(expect, payload)) {
             stats.authFailures++
-            Log.w(TAG, "服务端 proof 校验失败")
+            CshrLog.w(TAG, "服务端 proof 校验失败")
             sendErrorNow(CshrFrame.E_DECRYPT, "服务端 proof 校验失败")
             close("服务端认证失败")
             return
         }
 
         sessionKey = Auth.sessionKey(p, nonceClient = localNonce, nonceServer = pn)
-        Log.i(TAG, "服务端认证通过")
+        CshrLog.i(TAG, "服务端认证通过")
         markEstablished()
     }
 
     private fun markEstablished() {
         if (!established.compareAndSet(false, true)) return
         flushPending()
-        Log.i(TAG, "会话可用（%s），放行缓冲帧".format(if (sessionKey != null) "已派生会话密钥" else "明文模式"))
+        CshrLog.i(TAG, "会话可用（%s），放行缓冲帧".format(if (sessionKey != null) "已派生会话密钥" else "明文模式"))
         try {
             listener.onAuthenticated()
         } catch (e: Exception) {
-            Log.w(TAG, "onAuthenticated 回调异常：$e")
+            CshrLog.w(TAG, "onAuthenticated 回调异常：$e")
         }
     }
 
@@ -477,15 +477,19 @@ class CshrConn(
         buf.put(name)
 
         if (writeRaw(CshrFrame.encode(CshrFrame.HELLO, seq.getAndIncrement(), buf.array()))) {
-            Log.i(TAG, "已发 HELLO：$deviceName caps=0x%08X role=%c".format(helloCaps, role.toInt().toChar()))
+            CshrLog.i(TAG, "已发 HELLO：$deviceName caps=0x%08X role=%c".format(helloCaps, role.toInt().toChar()))
         }
     }
 
     // ------------------------------------------------------------ 心跳
 
     /**
-     * 检查周期固定 0.2 s，不是「睡 1.5 s 再看」——后者会让判死最多晚 1.5 s 触发，
-     * 直接超出「断网 3 s 判死」的设计（协议 §7 为此改过参数）。
+     * 检查周期固定 0.2 s。
+     *
+     * 判死阈值从 3 s 放宽到 12 s（2026-12-29 真机结论）：手机开热点、平板接热点这条
+     * 路上，平板的 Wi-Fi 一旦进省电或碰上信道忙，连续丢掉四五个心跳是常态。3 s 判死
+     * 会把"其实还连着"的链路反复掐掉再重连，界面上就是"手机一直已连接、平板一会儿
+     * 就未连接"。12 s ≈ 丢 6 个心跳，只有对端真的走了才会到。
      */
     private fun startHeartbeat() {
         hb = Thread({
@@ -503,7 +507,7 @@ class CshrConn(
                     send(CshrFrame.HEARTBEAT, ByteArray(0))
                 }
                 if (now - lastRxMs.get() > DEAD_MS) {
-                    Log.w(TAG, "心跳判死：${now - lastRxMs.get()}ms 无入站帧")
+                    CshrLog.w(TAG, "心跳判死：${now - lastRxMs.get()}ms 无入站帧")
                     close("心跳超时")
                     break
                 }
@@ -517,7 +521,16 @@ class CshrConn(
         const val PROTO = 0x00010000
         private const val NONCE_LEN = 16
         private const val PENDING_MAX = 128
-        private const val HEARTBEAT_MS = 1_500L
-        private const val DEAD_MS = 3_000L
+        private const val HEARTBEAT_MS = 2_000L
+
+        /**
+         * 判死门槛：连续 15 个心跳没回才认定对端走了。
+         *
+         * 原来 12 s（≈6 个心跳）：平板 Wi-Fi 碰上信道忙、省电扫描、漫游，一次连丢
+         * 六七个心跳并不稀奇，于是链路被反复掐断重连，界面上就是"手机一直已连接、
+         * 平板一会儿未连接"。判死放宽到 30 s 后，真断线只是晚 18 秒才反应，
+         * 换来的是不再把好链路当坏链路杀掉。
+         */
+        private const val DEAD_MS = 30_000L
     }
 }

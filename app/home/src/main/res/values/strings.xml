@@ -23,6 +23,9 @@
     <string name="peer_none">未配对</string>
 
     <string name="feat_net">网络共享</string>
+    <string name="feat_comm">通信共享</string>
+    <string name="feat_file">文件互传</string>
+    <string name="feat_file_sub">平板 ⇄ 手机，双向复制文件与安装包</string>
     <string name="feat_call">通话共享</string>
     <string name="feat_sms">短信共享</string>
     <string name="feat_cast">投屏</string>
@@ -33,6 +36,26 @@
     <string name="state_no_sim">手机未插卡</string>
     <string name="state_casting">投屏中</string>
     <string name="state_waiting">等待对方连接…</string>
+
+    <!-- 文件管理 -->
+    <string name="fm_up">上级</string>
+    <string name="fm_refresh">刷新</string>
+    <string name="fm_new">新建</string>
+    <string name="fm_copy">复制 →</string>
+    <string name="fm_move">移动 →</string>
+    <string name="fm_copy_left">← 复制</string>
+    <string name="fm_move_left">← 移动</string>
+    <string name="fm_delete">删除</string>
+    <string name="fm_rename">重命名</string>
+    <string name="fm_positions">位置</string>
+    <string name="fm_empty">这个目录是空的</string>
+    <string name="fm_no_perm">没有读取存储的权限，请在系统设置里允许「所有文件访问」</string>
+    <string name="fm_selected">已选</string>
+    <string name="fm_local">平板 · 本机</string>
+    <string name="fm_remote">手机</string>
+    <string name="fm_remote_off">未连接手机</string>
+    <string name="fm_close">关闭</string>
+    <string name="fm_working">正在处理…</string>
 
     <string name="credit">作者：yztyq\n谢明：AOSP · Google cuttlefish</string>
 </resources>

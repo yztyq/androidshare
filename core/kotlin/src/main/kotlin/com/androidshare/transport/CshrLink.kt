@@ -60,7 +60,7 @@ class CshrLink(
             try {
                 listener.onFrame(frame)
             } catch (e: Exception) {
-                Log.w(TAG, "onFrame 回调异常：$e")
+                CshrLog.w(TAG, "onFrame 回调异常：$e")
             }
         }
 
@@ -68,7 +68,7 @@ class CshrLink(
             try {
                 listener.onPeerHello(name, caps)
             } catch (e: Exception) {
-                Log.w(TAG, "onPeerHello 回调异常：$e")
+                CshrLog.w(TAG, "onPeerHello 回调异常：$e")
             }
         }
 
@@ -76,12 +76,12 @@ class CshrLink(
             try {
                 listener.onAuthenticated()
             } catch (e: Exception) {
-                Log.w(TAG, "onAuthenticated 回调异常：$e")
+                CshrLog.w(TAG, "onAuthenticated 回调异常：$e")
             }
         }
 
         override fun onClosed(reason: String) {
-            Log.i(TAG, "连接关闭：$reason")
+            CshrLog.i(TAG, "连接关闭：$reason")
         }
     }
 
@@ -130,7 +130,7 @@ class CshrLink(
                 newConn.start()
                 connectedOnce = true
                 attempt = 0
-                Log.i(TAG, "已连接 $host:$port")
+                CshrLog.i(TAG, "已连接 $host:$port")
                 listener.onConnected()
 
                 while (running.get() && newConn.isAlive) {
@@ -155,7 +155,7 @@ class CshrLink(
                 try {
                     listener.onDisconnected(reason)
                 } catch (e: Exception) {
-                    Log.w(TAG, "onDisconnected 回调异常：$e")
+                    CshrLog.w(TAG, "onDisconnected 回调异常：$e")
                 }
             }
 
@@ -164,14 +164,14 @@ class CshrLink(
             attempt++
             stats.reconnects++
             val delay = backoffMs(attempt)
-            Log.w(TAG, "断开（$reason），${delay}ms 后第 $attempt 次重连")
+            CshrLog.w(TAG, "断开（$reason），${delay}ms 后第 $attempt 次重连")
             try {
                 Thread.sleep(delay)
             } catch (e: InterruptedException) {
                 break
             }
         }
-        Log.i(TAG, "链路线程退出")
+        CshrLog.i(TAG, "链路线程退出")
     }
 
     private fun backoffMs(attempt: Int): Long {

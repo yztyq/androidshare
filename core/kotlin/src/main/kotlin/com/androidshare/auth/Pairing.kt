@@ -115,6 +115,56 @@ object Pairing {
     }
 
     /**
+     * 软 AP 凭据的轮换周期：每 30 分钟一个"场次"。
+     *
+     * 为什么是时间桶而不是"每次连接时随机生成再传给对端"：两端之间除了这条配对密钥
+     * 没有任何先验通道，热点一旦换了名字口令，平板得靠**某种两端都能独立算出**的规则
+     * 才知道新值。时间桶正是这种规则——不传参、不会丢、离线重连也算得出来。
+     *
+     * 30 分钟：太短会让长时间投屏中途被踢一次（热点重建），太长则"每次连接都不同"
+     * 退化成"每天都一样"。半小时是两者之间的折中。
+     */
+    const val AP_ROTATE_MS: Long = 30L * 60 * 1000
+
+    /**
+     * 当前场次号。两端时钟只要在同一个 30 分钟窗口里，算出来就相同。
+     *
+     * 边界附近（比如两端差了几分钟、刚好跨过整点）会算出相邻的两个号，
+     * 所以连接侧要按"当前、上一场、下一场"三个候选依次试，见 ApIdentity.candidates。
+     */
+    fun apSession(nowMs: Long): Long = nowMs / AP_ROTATE_MS
+
+    /** 带场次的软 AP 口令。场次参与摘要，所以每 30 分钟换一个。 */
+    fun softApPassphrase(key: ByteArray, session: Long): String {
+        val d = java.security.MessageDigest.getInstance("SHA-256").apply {
+            update(key)
+            update("androidshare/softap/v2/$session".toByteArray())
+        }.digest()
+        val sb = StringBuilder("AS")
+        for (i in 0 until 15) sb.append("%02x".format(d[i]))
+        return sb.toString()
+    }
+
+    /**
+     * 带场次的软 AP 名字，形如 `AS3f9a2c`：名字和口令一起换，光换口令挡不住"认得出是同一台"。
+     *
+     * **SSID 里不能出现连字符**（原来是 `"AS-" + hex`）。手机侧靠
+     * `cmd wifi start-softap <ssid> wpa2 <pwd> -b 2` 起热点，那个 argparse 会把
+     * `-3f9a2c` 当成未知选项，整条命令失败、错误只写 stderr、stdout 是空串；
+     * 上层读到空串就当成功，把 `apSsidInUse` 写成这个名字，看护循环再也不会重建，
+     * 界面就永远停在"等待对方连接"（实测把名字换成 ASF8076F 立刻正常，wlan2 拿到 IP）。
+     */
+    fun softApSsid(key: ByteArray, session: Long): String {
+        val d = java.security.MessageDigest.getInstance("SHA-256").apply {
+            update(key)
+            update("androidshare/ssid/v2/$session".toByteArray())
+        }.digest()
+        val sb = StringBuilder("AS")
+        for (i in 0 until 3) sb.append("%02x".format(d[i]))
+        return sb.toString()
+    }
+
+    /**
      * 预热。
      *
      * 手机侧是在 onStartCommand 的主线程上构造 [com.androidshare.transport.CshrLink]

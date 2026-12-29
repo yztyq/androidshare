@@ -1,0 +1,146 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  通话中界面。
+
+  成为默认电话应用后，系统的通话 UI 由我们画（Telecom 只负责把 Call 交过来）。
+  深色底、大号码、三个圆按钮：静音 / 免提 / 挂断。
+  无论这通电话来自「安卓互联」通道还是平板自己的卡，都复用这个界面。
+-->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#16181D"
+    android:gravity="center_horizontal"
+    android:orientation="vertical"
+    android:paddingHorizontal="32dp"
+    android:paddingVertical="48dp">
+
+    <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
+        android:id="@+id/tv_state"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="24dp"
+        android:text="正在呼叫…"
+        android:textColor="#9AA0A8"
+        android:textSize="15sp" />
+
+    <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
+        android:id="@+id/tv_number"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="18dp"
+        android:gravity="center"
+        android:maxLines="2"
+        android:textColor="#FFFFFF"
+        android:textSize="36sp"
+        android:textStyle="bold" />
+
+    <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
+        android:id="@+id/tv_timer"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="10dp"
+        android:text="00:00"
+        android:textColor="#6F7681"
+        android:textSize="15sp" />
+
+    <Space
+        android:layout_width="1dp"
+        android:layout_height="0dp"
+        android:layout_weight="1" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center"
+        android:orientation="horizontal">
+
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:gravity="center"
+            android:orientation="vertical">
+
+            <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
+                android:id="@+id/btn_mute"
+                android:layout_width="72dp"
+                android:layout_height="72dp"
+                android:background="@drawable/bg_incall_btn"
+                android:gravity="center"
+                android:text="静音"
+                android:textColor="#FFFFFF"
+                android:textSize="14sp" />
+
+            <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:text="静音"
+                android:textColor="#9AA0A8"
+                android:textSize="12sp" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="36dp"
+            android:gravity="center"
+            android:orientation="vertical">
+
+            <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
+                android:id="@+id/btn_speaker"
+                android:layout_width="72dp"
+                android:layout_height="72dp"
+                android:background="@drawable/bg_incall_btn"
+                android:gravity="center"
+                android:text="免提"
+                android:textColor="#FFFFFF"
+                android:textSize="14sp" />
+
+            <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:text="免提"
+                android:textColor="#9AA0A8"
+                android:textSize="12sp" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="36dp"
+            android:gravity="center"
+            android:orientation="vertical">
+
+            <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
+                android:id="@+id/btn_hangup"
+                android:layout_width="80dp"
+                android:layout_height="80dp"
+                android:background="@drawable/bg_hangup"
+                android:gravity="center"
+                android:text="挂断"
+                android:textColor="#FFFFFF"
+                android:textSize="16sp" />
+
+            <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:text="挂断"
+                android:textColor="#9AA0A8"
+                android:textSize="12sp" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
+        android:id="@+id/tv_tip"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="28dp"
+        android:gravity="center"
+        android:text="声音由手机侧送出，经音频桥在平板扬声器播放"
+        android:textColor="#565C66"
+        android:textSize="11sp" />
+
+</LinearLayout>

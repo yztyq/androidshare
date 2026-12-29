@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 拨号键：绿色圆形，跟通话界面"接听/呼叫"的语义保持一致 -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="oval">
+    <solid android:color="@color/online" />
+</shape>

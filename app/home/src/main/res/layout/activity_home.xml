@@ -22,7 +22,7 @@
             android:gravity="center_vertical"
             android:orientation="horizontal">
 
-            <TextView
+            <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
@@ -43,7 +43,7 @@
                 android:tint="@color/text_sub" />
         </LinearLayout>
 
-        <TextView
+        <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
             android:id="@+id/tv_subtitle"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -60,7 +60,7 @@
             android:gravity="center_vertical"
             android:orientation="horizontal">
 
-            <TextView
+            <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
@@ -68,7 +68,7 @@
                 android:textColor="@color/text_sub"
                 android:textSize="14sp" />
 
-            <TextView
+            <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
                 android:id="@+id/btn_beacon"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
@@ -81,7 +81,7 @@
                 android:textColor="@color/accent"
                 android:textSize="13sp" />
 
-            <TextView
+            <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
                 android:id="@+id/btn_pair"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
@@ -114,14 +114,14 @@
                 android:layout_weight="1"
                 android:orientation="vertical">
 
-                <TextView
+                <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:text="@string/label_device"
                     android:textColor="@color/text_sub"
                     android:textSize="12sp" />
 
-                <TextView
+                <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
                     android:id="@+id/dev_model"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -133,7 +133,7 @@
                     android:textSize="16sp"
                     android:textStyle="bold" />
 
-                <TextView
+                <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="14dp"
@@ -141,7 +141,7 @@
                     android:textColor="@color/text_sub"
                     android:textSize="12sp" />
 
-                <TextView
+                <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
                     android:id="@+id/dev_version"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -150,7 +150,7 @@
                     android:textColor="@color/text"
                     android:textSize="12sp" />
 
-                <TextView
+                <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="14dp"
@@ -158,7 +158,7 @@
                     android:textColor="@color/text_sub"
                     android:textSize="12sp" />
 
-                <TextView
+                <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
                     android:id="@+id/dev_platform"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -167,7 +167,7 @@
                     android:textColor="@color/text"
                     android:textSize="12sp" />
 
-                <TextView
+                <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="14dp"
@@ -175,7 +175,7 @@
                     android:textColor="@color/text_sub"
                     android:textSize="12sp" />
 
-                <TextView
+                <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
                     android:id="@+id/dev_kernel"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -194,7 +194,7 @@
                 android:layout_weight="1"
                 android:orientation="vertical">
 
-                <TextView
+                <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:text="@string/label_peer"
@@ -211,7 +211,7 @@
         </LinearLayout>
 
         <!-- 共享功能 -->
-        <TextView
+        <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="26dp"
@@ -258,7 +258,7 @@
                         android:background="@drawable/dot_off" />
                 </FrameLayout>
 
-                <TextView
+                <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="14dp"
@@ -267,7 +267,7 @@
                     android:textSize="17sp"
                     android:textStyle="bold" />
 
-                <TextView
+                <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
                     android:id="@+id/sub_net"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -284,7 +284,7 @@
                 android:layout_height="1dp" />
 
             <LinearLayout
-                android:id="@+id/card_call"
+                android:id="@+id/card_comm"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
@@ -298,7 +298,7 @@
                     android:layout_height="44dp">
 
                     <ImageView
-                        android:id="@+id/icon_call"
+                        android:id="@+id/icon_comm"
                         android:layout_width="44dp"
                         android:layout_height="44dp"
                         android:background="@drawable/bg_tile_off"
@@ -308,24 +308,24 @@
                         android:tint="@color/text_sub" />
 
                     <View
-                        android:id="@+id/dot_call"
+                        android:id="@+id/dot_comm"
                         android:layout_width="8dp"
                         android:layout_height="8dp"
                         android:layout_gravity="top|end"
                         android:background="@drawable/dot_off" />
                 </FrameLayout>
 
-                <TextView
+                <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="14dp"
-                    android:text="@string/feat_call"
+                    android:text="@string/feat_comm"
                     android:textColor="@color/text"
                     android:textSize="17sp"
                     android:textStyle="bold" />
 
-                <TextView
-                    android:id="@+id/sub_call"
+                <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
+                    android:id="@+id/sub_comm"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="5dp"
@@ -345,7 +345,7 @@
             android:orientation="horizontal">
 
             <LinearLayout
-                android:id="@+id/card_sms"
+                android:id="@+id/card_file"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
@@ -359,40 +359,32 @@
                     android:layout_height="44dp">
 
                     <ImageView
-                        android:id="@+id/icon_sms"
+                        android:id="@+id/icon_file"
                         android:layout_width="44dp"
                         android:layout_height="44dp"
-                        android:background="@drawable/bg_tile_off"
+                        android:background="@drawable/bg_tile"
                         android:contentDescription="@null"
                         android:padding="10dp"
-                        android:src="@drawable/ic_sms"
-                        android:tint="@color/text_sub" />
-
-                    <View
-                        android:id="@+id/dot_sms"
-                        android:layout_width="8dp"
-                        android:layout_height="8dp"
-                        android:layout_gravity="top|end"
-                        android:background="@drawable/dot_off" />
+                        android:src="@drawable/ic_folder"
+                        android:tint="@color/accent" />
                 </FrameLayout>
 
-                <TextView
+                <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="14dp"
-                    android:text="@string/feat_sms"
+                    android:text="@string/feat_file"
                     android:textColor="@color/text"
                     android:textSize="17sp"
                     android:textStyle="bold" />
 
-                <TextView
-                    android:id="@+id/sub_sms"
+                <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="5dp"
                     android:ellipsize="end"
                     android:maxLines="1"
-                    android:text="@string/state_off"
+                    android:text="@string/feat_file_sub"
                     android:textColor="@color/text_sub"
                     android:textSize="13sp" />
             </LinearLayout>
@@ -433,7 +425,7 @@
                         android:background="@drawable/dot_off" />
                 </FrameLayout>
 
-                <TextView
+                <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="14dp"
@@ -442,7 +434,7 @@
                     android:textSize="17sp"
                     android:textStyle="bold" />
 
-                <TextView
+                <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
                     android:id="@+id/sub_cast"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -455,7 +447,7 @@
             </LinearLayout>
         </LinearLayout>
 
-        <TextView
+        <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="34dp"

@@ -26,9 +26,21 @@ class AppSettings(ctx: Context) {
         get() = sp.getString(KEY_HOST, "") ?: ""
         set(v) = sp.edit().putString(KEY_HOST, v.trim()).apply()
 
+    /** 投屏端口（平板侧 MirrorService 监听、手机采集端去连）。 */
     var port: Int
         get() = sp.getInt(KEY_PORT, DEFAULT_PORT)
         set(v) = sp.edit().putInt(KEY_PORT, v).apply()
+
+    /**
+     * 通信共享端口：手机侧 LinkServerService 监听、平板侧 LinkService 去连。
+     *
+     * 必须和投屏分开。以前两边都用 DEFAULT_PORT=7301，平板既监听 7301 投屏、
+     * 又被要求监听/连接 7301 的通信共享链路，一条端口被两个业务抢；
+     * 连错端口的表现就是"通道明明通了，但拨号短信没反应"。
+     */
+    var channelPort: Int
+        get() = sp.getInt(KEY_CHANNEL_PORT, CHANNEL_PORT)
+        set(v) = sp.edit().putInt(KEY_CHANNEL_PORT, v).apply()
 
     /**
      * 网络共享时允许接入的客户端 MAC。空串表示不限制。
@@ -65,11 +77,11 @@ class AppSettings(ctx: Context) {
      * 谁当"手机端"（出 SIM、当网关、采集屏幕）：能读 SIM 的那台。
      *
      * 不按谁点了卡片、也不按设置里手选的 role —— 共享方向固定是**手机 → 平板**，
-     * 平板点通话共享，仍然是手机把能力借出来。所以只看 android.hardware.telephony：
-     * 实测平板 TB375FC 只有 telephony.ims、没有 telephony，红魔则是一整套。
+     * 平板点通话共享，仍然是手机把能力借出来。判定收在 [Role] 里统一做，这里只转发，
+     * 免得两处各写一份 hasSystemFeature、以后又漂移。
      */
     val isSender: Boolean
-        get() = ctx.packageManager.hasSystemFeature(PackageManager.FEATURE_TELEPHONY)
+        get() = Role.isPhone(ctx)
 
     /**
      * 用户是否想要一条通道（点了通话 / 短信 / 网络 / 投屏任一卡片）。
@@ -86,8 +98,11 @@ class AppSettings(ctx: Context) {
         const val ROLE_SEND = "send"
         const val ROLE_RECV = "recv"
 
-        /** 与协议、recv.py、wire 上的默认值一致。 */
+        /** 投屏默认端口。与协议、recv.py、wire 上的默认值一致。 */
         const val DEFAULT_PORT = 7301
+
+        /** 通信共享默认端口：手机监听、平板去连。固定与投屏错开。 */
+        const val CHANNEL_PORT = 7303
 
         /** 软 AP 的 SSID，两端共用。 */
         const val AP_SSID = "AndroidShare"
@@ -98,6 +113,7 @@ class AppSettings(ctx: Context) {
         private const val KEY_ROLE = "role"
         private const val KEY_HOST = "host"
         private const val KEY_PORT = "port"
+        private const val KEY_CHANNEL_PORT = "channelPort"
         private const val KEY_CLIENT_MAC = "clientMac"
         private const val KEY_AP_PWD = "apPassphrase"
         private const val KEY_AP_SSID_IN_USE = "apSsidInUse"

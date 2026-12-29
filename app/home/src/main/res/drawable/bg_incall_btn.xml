@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 通话界面底部圆形按钮（静音/免提）：深色玻璃感，白图标 -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="oval">
+    <solid android:color="#2A2F37" />
+</shape>

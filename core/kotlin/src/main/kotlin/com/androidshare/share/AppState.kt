@@ -40,6 +40,16 @@ object AppState {
      */
     @Volatile var peerIp = ""
 
+    /**
+     * 本机软 AP 接口上的地址（手机侧）。
+     *
+     * 红魔这类机器上同时有 wlan0（上游 Wi-Fi，家里路由 192.168.3.x）和 wlan2
+     * （软 AP，10.94.52.155）。蓝牙里要告诉对端"连我哪个地址"时必须给热点那个，
+     * 而"取第一个 wlan 接口地址"会拿到 wlan0 —— 平板就会去连一个有它才有的地址，
+     * 表现成一直连不上。所以热点起好之后把地址记在这儿，报地址时优先用它。
+     */
+    @Volatile var apIp = ""
+
     /** 本机是否正在采集发送。 */
     @Volatile var casting = false
 
@@ -48,6 +58,17 @@ object AppState {
 
     /** 最近一次收到的 SIM 状态描述。 */
     @Volatile var simText = ""
+
+    /**
+     * 最近一次收到的卡身份：ICCID / IMSI / MCC / MNC。
+     *
+     * 手机侧只有 root 读得到，取不到时是空串。OPPO vircomm 的虚拟卡要这几项，
+     * 所以单独存一份，不塞进 [simText] 那个给人看的字符串里。
+     */
+    @Volatile var simIccid = ""
+    @Volatile var simImsi = ""
+    @Volatile var simMcc = ""
+    @Volatile var simMnc = ""
 
     /** 最近一次收到的短信摘要。 */
     @Volatile var smsText = ""

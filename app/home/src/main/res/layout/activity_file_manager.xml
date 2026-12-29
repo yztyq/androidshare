@@ -1,0 +1,254 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  文件互传：左栏是平板本机，右栏是手机，形态照 x-plore 的双栏。
+
+  这一页不是全屏的：它是浮动窗（尺寸与投屏悬浮窗同一套规则：高度吃满可用高度，
+  宽度按比例折算），并且是**非模态**的 —— 窗外点一下能直接操作平板别的东西。
+
+  结构：
+    fm_header  标题行（← / 文件互传 / 平板⇄手机 / 最小化 / 关闭）—— 同时是拖动把手
+    fm_body    两栏 + 底部状态，最小化时整块收起，只剩标题条
+    每栏：设备名 + 面包屑 + 列表 + 收窄时换成一条 90° 竖排的地址
+-->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/bg_window"
+    android:orientation="vertical"
+    android:paddingStart="14dp"
+    android:paddingTop="8dp"
+    android:paddingEnd="14dp"
+    android:paddingBottom="8dp">
+
+    <!-- 标题行：返回 + 名字 + 双向箭头 + 最小化 + 关闭（这一条同时是窗口拖动把手） -->
+    <LinearLayout
+        android:id="@+id/fm_header"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
+            android:id="@+id/btn_back"
+            style="@style/FileChip"
+            android:text="←" />
+
+        <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="10dp"
+            android:letterSpacing="0.02"
+            android:maxLines="1"
+            android:text="@string/feat_file"
+            android:textColor="@color/text"
+            android:textSize="17sp"
+            android:textStyle="bold" />
+
+        <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
+            android:id="@+id/tv_arrow"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:ellipsize="end"
+            android:gravity="end"
+            android:maxLines="1"
+            android:text="平板 ⇄ 手机"
+            android:textColor="@color/text_sub"
+            android:textSize="12sp" />
+
+        <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
+            android:id="@+id/btn_min"
+            style="@style/FileChip"
+            android:layout_marginStart="8dp"
+            android:text="—" />
+
+        <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
+            android:id="@+id/btn_close"
+            style="@style/FileChip"
+            android:layout_marginStart="6dp"
+            android:text="@string/fm_close" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:id="@+id/fm_body"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:orientation="vertical">
+
+        <!-- 两栏：左平板 / 右手机 -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_marginTop="6dp"
+            android:layout_weight="1"
+            android:baselineAligned="false"
+            android:orientation="horizontal">
+
+            <!-- ================= 左栏：平板本机 ================= -->
+            <LinearLayout
+                android:id="@+id/left_pane"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1"
+                android:background="@drawable/bg_card"
+                android:orientation="vertical"
+                android:paddingTop="6dp"
+                android:paddingBottom="4dp">
+
+                <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
+                    android:id="@+id/left_title"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:ellipsize="end"
+                    android:maxLines="1"
+                    android:paddingStart="10dp"
+                    android:paddingEnd="10dp"
+                    android:text="@string/fm_local"
+                    android:textColor="@color/text"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+
+                <!-- 面包屑：胶囊分段，代码里按当前路径生成 -->
+                <HorizontalScrollView
+                    android:id="@+id/left_crumb_box"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:paddingStart="8dp"
+                    android:paddingEnd="8dp"
+                    android:scrollbars="none">
+
+                    <LinearLayout
+                        android:id="@+id/left_crumb"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal" />
+                </HorizontalScrollView>
+
+                <!-- 收窄时这一栏只留一条 90° 竖排的地址（照大样图：像书脊） -->
+                <FrameLayout
+                    android:id="@+id/left_note_box"
+                    android:layout_width="match_parent"
+                    android:layout_height="0dp"
+                    android:layout_weight="1"
+                    android:visibility="gone">
+
+                    <TextView
+                        android:id="@+id/left_note"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_gravity="center"
+                        android:ellipsize="end"
+                        android:maxLines="1"
+                        android:textColor="@color/text_sub"
+                        android:textSize="12sp" />
+                </FrameLayout>
+
+                <ListView
+                    android:id="@+id/left_list"
+                    android:layout_width="match_parent"
+                    android:layout_height="0dp"
+                    android:layout_marginTop="4dp"
+                    android:layout_weight="1"
+                    android:clipToPadding="false"
+                    android:divider="@null"
+                    android:paddingTop="4dp"
+                    android:scrollbars="none" />
+            </LinearLayout>
+
+            <!-- 中缝操作条：上级/刷新/新建/重命名/复制/移动/删除，作用在"当前放大的那一栏" -->
+            <LinearLayout
+                android:id="@+id/mid_ops"
+                android:layout_width="wrap_content"
+                android:layout_height="match_parent"
+                android:layout_marginStart="5dp"
+                android:layout_marginEnd="5dp"
+                android:gravity="center_vertical"
+                android:orientation="vertical" />
+
+            <LinearLayout
+                android:id="@+id/right_pane"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_marginStart="6dp"
+                android:layout_weight="1"
+                android:background="@drawable/bg_card"
+                android:orientation="vertical"
+                android:paddingTop="6dp"
+                android:paddingBottom="4dp">
+
+                <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
+                    android:id="@+id/right_title"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:ellipsize="end"
+                    android:maxLines="1"
+                    android:paddingStart="10dp"
+                    android:paddingEnd="10dp"
+                    android:text="@string/fm_remote"
+                    android:textColor="@color/text"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+
+                <HorizontalScrollView
+                    android:id="@+id/right_crumb_box"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:paddingStart="8dp"
+                    android:paddingEnd="8dp"
+                    android:scrollbars="none">
+
+                    <LinearLayout
+                        android:id="@+id/right_crumb"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal" />
+                </HorizontalScrollView>
+
+                <FrameLayout
+                    android:id="@+id/right_note_box"
+                    android:layout_width="match_parent"
+                    android:layout_height="0dp"
+                    android:layout_weight="1"
+                    android:visibility="gone">
+
+                    <TextView
+                        android:id="@+id/right_note"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_gravity="center"
+                        android:ellipsize="end"
+                        android:maxLines="1"
+                        android:textColor="@color/text_sub"
+                        android:textSize="12sp" />
+                </FrameLayout>
+
+                <ListView
+                    android:id="@+id/right_list"
+                    android:layout_width="match_parent"
+                    android:layout_height="0dp"
+                    android:layout_marginTop="4dp"
+                    android:layout_weight="1"
+                    android:clipToPadding="false"
+                    android:divider="@null"
+                    android:paddingTop="4dp"
+                    android:scrollbars="none" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <TextView android:textAppearance="@android:style/TextAppearance.Material.Body1"
+            android:id="@+id/tv_status"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:paddingStart="2dp"
+            android:paddingTop="5dp"
+            android:textColor="@color/text_sub"
+            android:textSize="11sp" />
+    </LinearLayout>
+</LinearLayout>

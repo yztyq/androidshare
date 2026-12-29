@@ -29,6 +29,17 @@ class VideoDecoder(
     private var codec: MediaCodec? = null
     private val info = MediaCodec.BufferInfo()
 
+    /**
+     * 一把锁管住解码器的生命周期。
+     *
+     * 喂帧在链路线程上跑，`start()/release()` 在界面线程上跑（窗口创建、配置变更、
+     * 关窗）。两边不加锁时会出现"喂帧拿到 codec 的同时，界面线程把它 stop/release 了"，
+     * 报 `IllegalStateException: Invalid to call during stop(); only valid in executing
+     * state` 与 `codec is released already` —— 表现就是投屏第一秒黑屏/花屏，
+     * 停一下再开第二次才正常。
+     */
+    private val lock = Any()
+
     /** 喂进去 / 被丢掉 / 渲染出去的帧数，用来区分「没收到」「收到但进不去」「进去了没渲染」。 */
     var fedFrames = 0L
         private set
@@ -40,8 +51,8 @@ class VideoDecoder(
     /** 整帧上限：1080p 的 IDR 约 100~200 KB，留 4 倍余量。 */
     private val maxInputSize = 1 shl 21
 
-    fun start(entryFrame: ByteArray? = null) {
-        release()
+    fun start(entryFrame: ByteArray? = null) = synchronized(lock) {
+        releaseLocked()
 
         val fmt = MediaFormat.createVideoFormat(mime, config.width, config.height)
         fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxInputSize)
@@ -58,8 +69,16 @@ class VideoDecoder(
         }
 
         val c = MediaCodec.createDecoderByType(mime)
-        c.configure(fmt, surface, null, 0)
-        c.start()
+        try {
+            c.configure(fmt, surface, null, 0)
+            c.start()
+        } catch (t: Throwable) {
+            // configure/start 失败要把半成品收掉，否则下一次 start 会拿到一个坏句柄
+            runCatching { c.stop() }
+            runCatching { c.release() }
+            onNeedKeyframe()
+            return
+        }
         codec = c
     }
 
@@ -69,15 +88,15 @@ class VideoDecoder(
      * 返回 false 表示这一帧没进解码器（输入缓冲拿不到或超长），调用方应把它
      * 当作丢弃处理；不要重试同一帧，解码器会自己等下一个入口帧。
      */
-    fun feed(nal: ByteArray, ptsUs: Long): Boolean {
+    fun feed(nal: ByteArray, ptsUs: Long): Boolean = synchronized(lock) {
         val c = codec ?: return false
 
         if (nal.size > maxInputSize) return false
 
         val inIdx = try {
             c.dequeueInputBuffer(10_000)
-        } catch (e: MediaCodec.CodecException) {
-            restart()
+        } catch (e: Exception) {
+            restartLocked()
             return false
         }
         if (inIdx < 0) {
@@ -96,25 +115,27 @@ class VideoDecoder(
             buf.clear()
             buf.put(nal)
             c.queueInputBuffer(inIdx, 0, nal.size, ptsUs, 0)
-        } catch (e: MediaCodec.CodecException) {
-            restart()
+        } catch (e: Exception) {
+            restartLocked()
             droppedFrames++
             return false
         }
 
         fedFrames++
-        drain()
+        drainLocked()
         return true
     }
 
     /** 把已解码的输出全部刷到 Surface。必须每帧调用，否则输出缓冲会耗尽。 */
-    fun drain() {
+    fun drain() = synchronized(lock) { drainLocked() }
+
+    private fun drainLocked() {
         val c = codec ?: return
         while (true) {
             val outIdx = try {
                 c.dequeueOutputBuffer(info, 0)
-            } catch (e: MediaCodec.CodecException) {
-                restart()
+            } catch (e: Exception) {
+                restartLocked()
                 return
             }
 
@@ -133,13 +154,16 @@ class VideoDecoder(
         }
     }
 
-    private fun restart() {
-        release()
+    private fun restartLocked() {
+        releaseLocked()
         codec = null
         onNeedKeyframe()
     }
 
-    fun release() {
+    fun release() = synchronized(lock) { releaseLocked() }
+
+    private fun releaseLocked() {
+        // 只在 executing 状态才 stop（configure 之后没 start 的、已经 stop 过的都会抛）
         try {
             codec?.stop()
         } catch (_: Exception) {

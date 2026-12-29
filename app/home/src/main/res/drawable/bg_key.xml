@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 拨号盘数字键：浅灰圆角方块，按下去不变形（无 ripple，平板触屏反馈够用） -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="@color/tile_off" />
+    <corners android:radius="28dp" />
+</shape>

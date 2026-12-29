@@ -1,0 +1,6 @@
+id=androidshare-audio
+name=安卓互联 · 通话音频桥
+version=1.0
+versionCode=1
+author=yztyq
+description=把安卓互联装成 priv-app，并放行通话音频采集所需的 signature 权限（CAPTURE_AUDIO_OUTPUT / CAPTURE_VOICE_COMMUNICATION_OUTPUT / MODIFY_AUDIO_ROUTING）。没有它，平板只能拨号不能听到对方。

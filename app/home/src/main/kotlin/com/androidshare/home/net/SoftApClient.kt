@@ -11,6 +11,7 @@ import android.net.wifi.WifiNetworkSuggestion
 import android.os.IBinder
 import android.util.Log
 import com.androidshare.home.AppSettings
+import com.androidshare.home.Role
 import com.androidshare.net.sleepQuietly
 import com.androidshare.pair.PairStore
 import com.androidshare.share.AppState
@@ -37,31 +38,41 @@ class SoftApClient : Service() {
     /** 手机端热点名/口令来自它的 pairKey，本机用同一次配对的记录算出同一个。 */
     private val store by lazy { PairStore(this) }
 
+    /**
+     * 角色自校验：接热点只属于平板（使用方）。
+     *
+     * 手机要是也跑这份服务，它会拿同一份 pairKey 算出自己的热点名去连自己，
+     * 连不上还会每 15 秒重试一次，白白拖着一条线程和一个前台服务。
+     */
+    override fun onCreate() {
+        super.onCreate()
+        if (!Role.isPad(this)) {
+            Log.w(TAG, "本机是 PHONE 角色，热点客户端不该在这里起，退场")
+            stopSelf()
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForeground(NOTIF_ID, buildNotification("正在接入热点"))
         val s = AppSettings(this)
         suggest(s)
         worker.execute {
-            // 同样常驻看护：热点侧会被系统按空闲策略关掉再重开，平板这边得跟着重连。
+            // 常驻看护，**连上也不退场**。
+            //
+            // 以前这里一旦 AppState.connected 就 stopSelf()：链路通了就没人再看 Wi-Fi 了。
+            // 可系统会把"看起来没网"的热点判成差网络，自动切回家用路由器（实测
+            // HUAWEI-XN7NWR_HiLink），一切走就 ENETUNREACH，界面就"连着一会又未连接"。
+            // 所以看护得一直在，掉了马上抢回来。
             while (!Thread.currentThread().isInterrupted) {
-                // 链路已经通了就退场：这时候热点一定是好的（TCP 通得过），继续每两分钟
-                // 醒一次只是白占一个前台服务和一条线程。真断了由首页兜底再把这个服务拉起来。
-                if (AppState.connected) {
-                    Log.i(TAG, "通道已通，热点看护退场")
-                    AppState.apUp = false
-                    stopSelf()
-                    return@execute
-                }
                 // Wi-Fi 关着的时候 connect-network 一定失败，界面就永远"等待对方连接"。
                 // 实测平板被关过 Wi-Fi（Wifi is disabled），点建立连接毫无反应，只能手动去设置里开。
                 if (!wifiEnabled()) enableWifi()
-                if (!isConnected()) {
-                    val out = sh("cmd wifi connect-network ${ApIdentity.ssid(store)} wpa2 ${ApIdentity.passphrase(store, s.apPassphrase)}")
-                    Log.i(TAG, "connect-network ${ApIdentity.ssid(store)} -> $out")
+                if (!isConnected(s)) {
+                    connect(s)
                 }
                 val ip = currentIp()
                 // 每条 `cmd wifi status` 都要 system_server 应答，peak 时段就是给整机添堵。
-                // 已经接上了就没什么可看的，把看护间隔放到两分钟；没接上才按 15 秒试。
+                // 已经接上了也还要看：系统随时可能把这个热点换掉，间隔放长到 30 秒即可。
                 val wait = if (ip != null) CONNECTED_MS else RETRY_MS
                 notify(if (ip != null) "已接入热点 · $ip" else "正在接入热点")
                 if (!sleepQuietly(wait)) return@execute
@@ -70,18 +81,48 @@ class SoftApClient : Service() {
         return START_STICKY
     }
 
+    /**
+     * 依次尝试候选凭据接入。
+     *
+     * 热点名/口令每 30 分钟换一场，而两端时钟不一定刚好同场（差几分钟、或正跨过整点），
+     * 所以按"当前场 → 上一场 → 下一场"逐个试：连错的口令只会失败，不会有什么副作用。
+     * 每个候选之间给足时间让系统真正去关联，别三条命令挤在一秒里发完。
+     */
+    private fun connect(s: AppSettings) {
+        val creds = ApIdentity.candidates(store, ApIdentity.FALLBACK_SSID, s.apPassphrase)
+        for (c in creds) {
+            if (isConnectedOn(c.ssid)) return
+            val out = sh("cmd wifi connect-network ${c.ssid} wpa2 ${c.pass}")
+            Log.i(TAG, "connect-network ${c.ssid}（场次 ${c.session}）-> $out")
+            if (out.contains("already", ignoreCase = true)) continue
+            // 关联 + DHCP + 认证通常 3–10 秒；给 6 秒再问一次，连上了就不再试下一个。
+            if (!sleepQuietly(6000)) return
+            if (isConnectedOn(c.ssid)) {
+                Log.i(TAG, "已接入 ${c.ssid}")
+                return
+            }
+        }
+    }
+
     private fun suggest(s: AppSettings) {
         val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
-        val suggestion = WifiNetworkSuggestion.Builder()
-            .setSsid(ApIdentity.ssid(store))
-            .setWpa2Passphrase(ApIdentity.passphrase(store, s.apPassphrase))
-            .setIsAppInteractionRequired(false)
-            .build()
+        val creds = ApIdentity.candidates(store, ApIdentity.FALLBACK_SSID, s.apPassphrase)
+        val list = creds.map { c ->
+            WifiNetworkSuggestion.Builder()
+                .setSsid(c.ssid)
+                .setWpa2Passphrase(c.pass)
+                .setIsAppInteractionRequired(false)
+                // 不写这一句，建议出来的网络默认是"计费网络"。
+                // 系统会因此给这条 Wi-Fi 打低分（实测 WifiInfo "Metered hint: true, score: 60"），
+                // 一有机会就切回家用路由器 —— 就是"连上一会又未连接"的根因。
+                .setIsMetered(false)
+                .build()
+        }
         // 同名建议重复添加会失败，先按完全相同的字段移除一次
-        runCatching { wm.removeNetworkSuggestions(listOf(suggestion)) }
+        runCatching { wm.removeNetworkSuggestions(list) }
             .onFailure { Log.w(TAG, "移除旧建议失败: ${it.message}") }
-        val status = wm.addNetworkSuggestions(listOf(suggestion))
-        Log.i(TAG, "addNetworkSuggestions -> $status（0 = 成功）")
+        val status = wm.addNetworkSuggestions(list)
+        Log.i(TAG, "addNetworkSuggestions ${list.size} 条 -> $status（0 = 成功）")
     }
 
     /**
@@ -91,19 +132,26 @@ class SoftApClient : Service() {
      * 这些信息普通权限就能读：Wi-Fi 开关看 WifiManager，连没连上看 connectionInfo 的
      * SSID，本机地址遍历一遍网卡。root 只在真的要 `connect-network` 时用一次。
      */
-    private fun isConnected(): Boolean {
-        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-        val raw = wm?.connectionInfo?.ssid ?: ""
-        val ssid = raw.trim('"')
-        // 读得到 SSID 就以 SSID 为准（热点名每对设备不同，按当前活动设备算）
-        if (ssid.isNotBlank() && !ssid.contains("unknown", ignoreCase = true)) {
-            return ssid == ApIdentity.ssid(store)
-        }
+    private fun isConnected(s: AppSettings): Boolean {
+        val want = ApIdentity.candidates(store, ApIdentity.FALLBACK_SSID, s.apPassphrase)
+            .map { it.ssid }
+        val ssid = currentSsid()
+        if (ssid.isNotBlank()) return ssid in want
         // 读不到（Android 13 起读 SSID 要位置权限，可能被系统挡掉）：只信链路状态。
         // 链路通了就说明热点是好的，不用再去连一次；没通才值得试。
         // 这里刻意不看网段：软 AP 的网段是会变的（实测同一台机器从 172.16.242.x
         // 换到过 10.108.235.x），把网段前缀写死迟早误判。
         return AppState.connected
+    }
+
+    private fun isConnectedOn(ssidWant: String): Boolean = currentSsid() == ssidWant
+
+    /** 当前连着的 Wi-Fi 名；读不到（没权限/没连）返回空串。 */
+    private fun currentSsid(): String {
+        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        val raw = wm?.connectionInfo?.ssid ?: ""
+        val ssid = raw.trim('"')
+        return if (ssid.isNotBlank() && !ssid.contains("unknown", ignoreCase = true)) ssid else ""
     }
 
     private fun wifiEnabled(): Boolean {
@@ -193,8 +241,8 @@ class SoftApClient : Service() {
         /** 没接上时的重试间隔。 */
         private const val RETRY_MS = 15_000L
 
-        /** 已经接上之后的看护间隔：热点掉了也会在 2 分钟内发现，不必每半分钟去问系统一遍。 */
-        private const val CONNECTED_MS = 120_000L
+        /** 已经接上之后的看护间隔：系统随时可能把这个热点换成别的 Wi-Fi，30 秒内要能发现。 */
+        private const val CONNECTED_MS = 30_000L
 
         /** 单条 root 命令上限，防止 su 卡住把看护线程挂死。 */
         private const val SHELL_TIMEOUT_SEC = 20L
