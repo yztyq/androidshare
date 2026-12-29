@@ -33,10 +33,8 @@ import com.androidshare.home.net.P2pHostService
 import com.androidshare.home.net.SoftApClient
 import com.androidshare.home.net.SoftApHostService
 import com.androidshare.home.net.TunnelVpnService
-import com.androidshare.home.dialer.DialerActivity
-import com.androidshare.home.dialer.RoleSetup
 import com.androidshare.home.file.FileManagerActivity
-import com.androidshare.home.sms.SmsActivity
+import com.androidshare.home.dialer.RoleSetup
 import com.androidshare.pair.PairAgent
 import com.androidshare.pair.PairChannel
 import com.androidshare.pair.PairCrypto
@@ -194,7 +192,7 @@ class HomeActivity : Activity() {
                 AppState.callOn = true
                 AppState.smsOn = true
                 refresh()
-                if (Role.isPad(this)) openDialer()
+                if (Role.isPad(this)) openSystemDialer()
                 else if (AppState.callText.isNotEmpty()) toast(AppState.callText)
                 else toast("通信共享已开启，平板可直接拨号、收发短信")
             }
@@ -1006,23 +1004,6 @@ class HomeActivity : Activity() {
     @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == RoleSetup.REQ_DIALER) {
-            // 无论用户点同意还是拒绝，都进拨号盘：拒绝时走的是"回退版"界面（能拨、能挂断）
-            toast(
-                if (RoleSetup.held(this, RoleManager.ROLE_DIALER)) "已设为默认电话应用"
-                else "没设为默认电话应用，先按应用内拨号盘使用",
-            )
-            DialerActivity.start(this)
-            return
-        }
-        if (requestCode == RoleSetup.REQ_SMS) {
-            toast(
-                if (RoleSetup.held(this, RoleManager.ROLE_SMS)) "已设为默认短信应用"
-                else "没设为默认短信应用，先按应用内短信使用",
-            )
-            SmsActivity.start(this)
-            return
-        }
         if (requestCode == REQ_VPN) {
             if (resultCode == RESULT_OK) startTunnel()
             else toast("没给 VPN 授权，网络共享用不了")
@@ -1097,34 +1078,15 @@ class HomeActivity : Activity() {
     // ------------------------------------------------------------ 自带界面（平板）
 
     /**
-     * 点「通话共享」：先把默认电话角色要来，再进拨号盘。
+     * 点「通信共享」：直接打系统拨号器。
      *
-     * 角色拿到了，系统才会把通话交给我们的 InCallService（通话界面也归我们画）；
-     * 用户拒绝也不要紧，应用内拨号盘 + 回退版界面照样能拨、能挂。
+     * 应用内的拨号盘、短信界面已经在 2026-12-30 03:5x 按用户要求删掉了——
+     * ALsim 现在是 LSPosed 钩进**系统自带**拨号器/短信里的一个按钮，
+     * 所以这里只需要把用户送到系统拨号器，按键就在那儿。
      */
-    private fun openDialer() {
-        if (RoleSetup.held(this, RoleManager.ROLE_DIALER)) {
-            DialerActivity.start(this)
-            return
-        }
-        if (RoleSetup.request(this, RoleManager.ROLE_DIALER, RoleSetup.REQ_DIALER)) {
-            toast("请把「安卓互联」设为默认电话应用")
-            return
-        }
-        DialerActivity.start(this)
-    }
-
-    /** 点「短信共享」：同理，先要默认短信角色，再进会话列表。 */
-    private fun openSms() {
-        if (RoleSetup.held(this, RoleManager.ROLE_SMS)) {
-            SmsActivity.start(this)
-            return
-        }
-        if (RoleSetup.request(this, RoleManager.ROLE_SMS, RoleSetup.REQ_SMS)) {
-            toast("请把「安卓互联」设为默认短信应用")
-            return
-        }
-        SmsActivity.start(this)
+    private fun openSystemDialer() {
+        runCatching { startActivity(Intent(Intent.ACTION_DIAL)) }
+            .onFailure { toast("没找到可用的电话应用，先打开系统「电话」") }
     }
 
     // ------------------------------------------------------------ 配对

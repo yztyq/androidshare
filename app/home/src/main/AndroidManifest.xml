@@ -175,91 +175,19 @@
                 android:value="true" />
         </service>
 
-        <!-- 拨号盘：桌面「电话」图标与 tel: 意图都进这里 -->
-        <activity
-            android:name=".home.dialer.DialerActivity"
-            android:exported="true"
-            android:launchMode="singleTop">
-            <intent-filter>
-                <action android:name="android.intent.action.DIAL" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <data android:scheme="tel" />
-            </intent-filter>
-            <!--
-              系统判定「能不能当默认电话应用」时要找的正是这一条：action=DIAL、
-              不带 data 的声明（隐式 intent 会自带 DEFAULT，所以这里必须有它）。
-              少了它，add-role-holder 会报
-              "not qualified ... missing RequiredComponent{action=DIAL}"。
-            -->
-            <intent-filter>
-                <action android:name="android.intent.action.DIAL" />
-                <category android:name="android.intent.category.DEFAULT" />
-            </intent-filter>
-        </activity>
-
         <!--
-          桌面入口只保留「安卓互联」一个。
-          以前电话 / 短信各有一个 activity-alias 顶着独立图标，用户看到的是三个入口，
-          而真正该点的只有中间那个（手机上甚至两个都点不出东西）。现在别名还在
-          （内部跳转、旧快捷方式不失效），只是不再占用桌面。
+          自带拨号盘 / 短信界面已删除（2026-12-30）：ALsim 走的是 LSPosed 钩进
+          系统自带拨号器与短信里的按钮，App 内不再重复造一套。
+          默认电话 / 默认短信角色也不再申请了，那两条 intent-filter 一并去掉。
         -->
-        <activity-alias
-            android:name=".home.dialer.DialerEntry"
-            android:enabled="false"
-            android:exported="true"
-            android:icon="@mipmap/ic_launcher"
-            android:label="电话"
-            android:roundIcon="@mipmap/ic_launcher_round"
-            android:targetActivity=".home.dialer.DialerActivity" />
 
-        <!-- 通话中界面：系统版由 InCallService 拉起，回退版由拨号盘自己拉起 -->
+        <!-- 通话中界面：系统版由 InCallService 拉起 -->
         <activity
             android:name=".home.dialer.InCallActivity"
             android:configChanges="orientation|screenSize|keyboardHidden"
             android:excludeFromRecents="true"
             android:exported="false"
             android:launchMode="singleTop" />
-
-        <!-- 短信会话列表：桌面「短信」图标与 sms: 意图都进这里 -->
-        <activity
-            android:name=".home.sms.SmsActivity"
-            android:exported="true">
-            <intent-filter>
-                <action android:name="android.intent.action.SENDTO" />
-                <action android:name="android.intent.action.VIEW" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <data android:scheme="sms" />
-                <data android:scheme="smsto" />
-            </intent-filter>
-        </activity>
-
-        <activity-alias
-            android:name=".home.sms.SmsEntry"
-            android:enabled="false"
-            android:exported="true"
-            android:icon="@mipmap/ic_launcher"
-            android:label="短信"
-            android:roundIcon="@mipmap/ic_launcher_round"
-            android:targetActivity=".home.sms.SmsActivity" />
-
-        <!--
-          会话页同时承担「快速回复」入口（RESPOND_VIA_MESSAGE）：
-          这是默认短信角色要求的第三个组件。系统拨号器/来电界面在通话中
-          「用短信回复」就发这个 intent 过来，由我们接管。
-        -->
-        <activity
-            android:name=".home.sms.SmsThreadActivity"
-            android:exported="true"
-            android:permission="android.permission.SEND_RESPOND_VIA_MESSAGE">
-            <intent-filter>
-                <action android:name="android.intent.action.RESPOND_VIA_MESSAGE" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <data android:scheme="sms" />
-                <data android:scheme="smsto" />
-                <data android:scheme="mms" />
-                <data android:scheme="mmsto" />
-            </intent-filter>
-        </activity>
 
         <!--
           默认短信角色的资格凭据：系统判"谁能当短信应用"看的就是这个接收器

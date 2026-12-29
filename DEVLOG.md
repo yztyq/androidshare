@@ -657,3 +657,13 @@ F6-B1 平板下行通话没声音、F8 网络共享 root、F3 投屏中途重连
 - 原因：`SoftApClient` 每 30 秒按「本服务有没有拿到热点 IP」重发一次状态文案，走家用 Wi-Fi 时它拿不到 IP，就把已经连上的状态刷回未连接；手机端 `LinkServerService` 只写一次开场白，平板接入后没人更新。
 - 修复：状态文案只由真实会话驱动——`SoftApClient` 循环、`SoftApHostService` 热点就绪时都不再写通知；`LinkServerService.onClientConnected` 写「已连接 · 平板已接入」、`onClientDisconnected` 按 `AppState.connected` 回落；平板侧仍由 `LinkService.onAuthenticated / onDisconnected` 写。
 - 验收：平板 `android.text=已连接 · 手机在线`，手机 `android.text=已连接 · 平板已接入`。
+
+### 删掉 App 自带的拨号器与短信界面（2026-12-30 03:5x）
+- 用户要求：ALsim 已经在系统自带拨号器/短信里有了入口，App 里那套自己画的拨号盘、会话列表就是多造的一层，删掉。
+- 删除清单：
+  - 代码：`home/dialer/DialerActivity.kt`、`home/sms/SmsActivity.kt`、`home/sms/SmsThreadActivity.kt`
+  - Manifest：三个 `<activity>` + `.DialerEntry` / `.SmsEntry` 两个 alias，以及为申请「默认电话/默认短信角色」而写的 DIAL / SENDTO / RESPOND_VIA_MESSAGE intent-filter
+  - HomeActivity：删 `openDialer()` / `openSms()`、`onActivityResult` 里的 REQ_DIALER / REQ_SMS 分支与两个 import
+- 行为改为：首页点「通信共享」→ `Intent(ACTION_DIAL)` 直接进**系统拨号器**，ALsim 键就在那排（实测前台 `com.android.contacts/DialtactsActivityAlias`，底部「ALsim · 绿键 · 退格」齐全）。
+- 保留：`InCallActivity`（来电/通话中界面仍要它）、`SmsReceiver/MmsReceiver/SmsStore`（短信仍收进本地库，暂时没有界面读）。
+- 副作用：不再申请默认电话 / 默认短信角色，装完不会再把系统电话或短信抢过去。
