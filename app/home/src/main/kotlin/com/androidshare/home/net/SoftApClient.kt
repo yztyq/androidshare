@@ -136,6 +136,12 @@ class SoftApClient : Service() {
         val want = ApIdentity.candidates(store, ApIdentity.FALLBACK_SSID, s.apPassphrase)
             .map { it.ssid }
         val ssid = currentSsid()
+        // 链路已经通了就一律认"已连接"，哪怕当前挂的不是热点。
+        //
+        // 实测：平板连在家用路由器上、链路直连手机 192.168.3.108:7303 明明能用，
+        // 这里因为 ssid 不在热点候选里返回 false，看护每 15 秒发一次 connect-network
+        // 把 Wi-Fi 从家用路由器上抢下来，抢一次链路断一次 —— 就是"连着一会又未连接"。
+        if (AppState.connected) return true
         if (ssid.isNotBlank()) return ssid in want
         // 读不到（Android 13 起读 SSID 要位置权限，可能被系统挡掉）：只信链路状态。
         // 链路通了就说明热点是好的，不用再去连一次；没通才值得试。

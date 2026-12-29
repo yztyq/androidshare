@@ -10,9 +10,15 @@
     fm_body    两栏 + 底部状态，最小化时整块收起，只剩标题条
     每栏：设备名 + 面包屑 + 列表 + 收窄时换成一条 90° 竖排的地址
 -->
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent">
+
+<LinearLayout
+    android:id="@+id/fm_card"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
+    android:layout_gravity="top|start"
     android:background="@drawable/bg_window"
     android:orientation="vertical"
     android:paddingStart="14dp"
@@ -272,4 +278,56 @@
             android:textColor="@color/text_sub"
             android:textSize="11sp" />
     </LinearLayout>
-</LinearLayout>
+    </LinearLayout>
+
+    <!--
+      传输中浮层：窗口正中一条进度。
+      用户原话"进度条放在文件互传窗口中间"——所以不是塞在状态栏里，而是覆盖在两栏之上、
+      居中一块卡片：上面写"正在复制 xxx"，中间一条横向进度，下面跟百分比与字节数。
+      传输没完成时这块一直在，配合"窗口外触摸被锁住"，界面不会跳到别处去。
+    -->
+    <LinearLayout
+        android:id="@+id/tx_panel"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_gravity="center"
+        android:layout_marginStart="30dp"
+        android:layout_marginEnd="30dp"
+        android:background="@drawable/bg_tx_panel"
+        android:orientation="vertical"
+        android:paddingStart="18dp"
+        android:paddingTop="14dp"
+        android:paddingEnd="18dp"
+        android:paddingBottom="16dp"
+        android:visibility="gone">
+
+        <TextView
+            android:id="@+id/tx_title"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:textColor="@color/text"
+            android:textSize="13sp"
+            android:textStyle="bold" />
+
+        <ProgressBar
+            android:id="@+id/tx_bar"
+            style="?android:attr/progressBarStyleHorizontal"
+            android:layout_width="match_parent"
+            android:layout_height="6dp"
+            android:layout_marginTop="12dp"
+            android:max="100"
+            android:progress="0"
+            android:progressBackgroundTint="#FFE3E9F5"
+            android:progressTint="#FF2E6BE6" />
+
+        <TextView
+            android:id="@+id/tx_text"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:textColor="@color/text_sub"
+            android:textSize="12sp" />
+    </LinearLayout>
+</FrameLayout>

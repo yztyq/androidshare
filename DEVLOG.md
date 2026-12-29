@@ -495,3 +495,70 @@ F6-B1 平板下行通话没声音、F8 网络共享 root、F3 投屏中途重连
 ## 4. 待修（本轮新增记录）
 - **G1 大流量传输被 reset**：推送 150MB 时手机端还没收到 PUT，TCP 就被对端 reset。怀疑手机端读循环处理 chunk 时阻塞（写文件在同一条线程），导致接收窗口耗尽/超时。下一步：把 FileHost 的文件写入挪到独立线程 + 队列，读循环只入队。
 - 进度 UI 只在状态栏一行文字，窗口很窄时会被 ellipsize；如果之后要做成"进度条"，得在标题栏下面加一条 `ProgressBar`。
+
+---
+
+# 2026-12-30 02:20 文件互传：进度条挪到窗口正中 + 传输中锁住页面（超时才放开）
+
+## 1. 需求（用户两条原话）
+- "修吧，没有完成就不能跳到其他页面，超时才跳。"
+- "进度条放在文件互传窗口中间。"
+
+## 2. 做法
+
+### 2.1 进度条：窗口正中一张卡片
+- `activity_file_manager.xml` 的根从 `LinearLayout` 改成两层：外层 `FrameLayout`（`tx_panel` 就挂在这一层）→ 里层 `LinearLayout`（`id=fm_card`，原来那一整块）。
+- 新卡片 `tx_panel`：居中、左右 30dp、`bg_tx_panel`（白底 18dp 圆角 + 2dp 主色描边），里面三行：`tx_title`（"正在复制 X"）、`tx_bar`（`progressBarStyleHorizontal`，6dp 高，主色）、`tx_text`（"37%（56.3 MB / 150.0 MB）"）。
+- `showTxPanel(label)` / `hideTxPanel(ok, reason)`：开始弹卡片、成功把进度拉满写"已完成"、失败写"失败：只到 X / Y，链路断开或超时"，卡片收起留 900ms（成功）/1600ms（失败）。
+- `txTick()` 里同步刷 `status`、`txTitle`、`txText`、`txBar.progress` —— 状态栏那行仍保留（窗口窄时它是备份读数）。
+
+### 2.2 锁页：`busy` 闸门 + 触摸围栏
+- 闸门（`busy=true` 时一律拒绝并 toast"正在传输，先等这一趟完成（或超时）"）：
+  - `btn_close` / `btn_back` → 新函数 `closeWindow()`；`btn_min` → 新函数 `minimizeNow()`；`back()` 也走 `closeWindow()`；
+  - 列表单击 / 长按（`onItemClickListener` / `onItemLongClickListener` 开头）；
+  - `open(pane, path)` 导航入口（上级、面包屑、目录进入全走它）→ 日志记 `搬运中忽略导航 → 路径`；
+  - 中缝除"复制/移动"外的全部按钮（上级/刷新/新建/重命名/删除）；
+  - 标题栏拖动（`setupDrag` 的 ACTION_DOWN）。
+- 触摸围栏 `fence(on)`：传输时把窗口宽高临时改成 `MATCH_PARENT`、x/y 归 0，再把 `fm_card` 用新建的 `FrameLayout.LayoutParams(winW, winH)` 按原坐标摆回去 —— 于是"窗口之内、卡片之外"那一圈空白由这个窗口自己消费，事件到不了桌面和别的 App。结束时恢复 `winW×winH` 与原坐标。
+- 竞态：`txToken` 代次号，`hideTxPanel` 的延迟任务只对"自己那一趟"生效，防止旧收尾把新一趟的卡片关掉/把刚上的围栏解掉。
+
+## 3. 真机实测
+
+### 3.1 成立
+- 01:5x 平板 ← 手机 60MB（`/storage/emulated/0/0astest/0astest.bin`）复制到平板根：卡片出现在窗口正中，读数 `1%（13.8 MB / 1.35 GB）`（那次是大 APK）→ `4%（55.3 MB / 1.35 GB）` → `12%（7.6 MB / 60.0 MB）`，日志 `搬运完成 已传=62914560 总=62914560` → `进度卡片收回 ok=true` → `触摸围栏关：窗口 714x1709 回到 (21,97)`。
+- 传输中点"关闭"：窗口不关、toast"正在传输，等这一趟完成（或超时）再关"，日志无 `已关闭`。
+
+### 3.2 第一次失败并已修
+- 01:56 实测：只摘掉 `FLAG_NOT_TOUCH_MODAL` **锁不住** —— 传输中点窗外桌面"设置"的位置，直接点开了首页"投屏"卡片（走神时以为是桌面，其实是 HomeActivity 的卡片）。overlay 是 `NOT_FOCUSABLE`，摘了这个 flag 窗外事件照样漏下去。→ 改成整窗铺满全屏的 `fence`。
+- 围栏第一版：`layoutCard` 从旧 `layoutParams` 上改 width，结果卡片被拉成整屏（进度条变成贯穿全屏的长条）。→ 改成新建 `FrameLayout.LayoutParams(winW, winH)`，并写日志 `卡片重排 full=? WxH @(x,y)`。
+
+### 3.3 顺带修的
+- 中缝"刷新"原来只刷 `active` 栏，收窄那栏停在"未连接手机"就再也点不回来（01:52 实测点刷新毫无反应）。改成 `refreshActive()` 两栏都重载，日志 `刷新两栏`。
+
+## 4. 本轮新发现（未修，下一轮）
+
+### G2 重配对后热点名字对不上，平板长期 ENETUNREACH
+- 现象：手机热点 `AS224851`（`dumpsys wifi` 确认），热口令在 prefs 里是 `ASca6668…`；平板 `cmd wifi connect-network` 依次试 `AS7edbef / AS002b3e / AS263bed`，全部失败，wifi 侧 `Wifi is not connected`，链路日志刷 `ENETUNREACH`。
+- 两端时钟一致（epoch 完全相同、场次都是 999），`androidshare_pair.xml` 里的 `pairKey` 字符串也一致，用 Python 复算 `SHA256(key+"androidshare/ssid/v2/999")` 得 `AS08bb1c`，与手机实际 `AS224851` 不符 —— **说明手机起热点用的 key 不是 prefs 里那条 pairKey**（可能是配对前那份，或另一处存储）。
+- 同时复现旧注释里那个坑：系统把热点判成"差网络"后自动切回家用路由器 `HUAWEI-XN7NWR_HiLink`（平板拿到 192.168.3.130），App 看护又把它抢回来，来回拉锯。
+- 下一步：把"起热点用的 key/场次"和"平板候选用的 key/场次"打日志对齐，别只比 prefs；并让 ACCEPT 包直接带 `ssid + pass` 下发，平板不再自己派生（最稳）。
+
+## 5. 未验证
+- 围栏修复版（新建 `FrameLayout.LayoutParams`）只编译通过、已装平板，**没能在修好 G2 之前再截到一次传输中的图**；上一版已证"围栏开/关"逻辑与坐标正确，只差卡片宽度这一处。
+
+---
+
+# 2026-12-30 02:50 补记：修复"看护把 Wi-Fi 从别的网络抢走"
+
+## 1. Bug
+- 现象：平板明明连在家用路由器上、链路也能连手机，界面却"连一下断一下"。
+- 原因：`SoftApClient.isConnected()` 原来是"当前 SSID 不在热点候选里就返回 false"，于是看护每 15 秒发一次 `cmd wifi connect-network ASxxxx`，把 Wi-Fi 从家用路由器上抢下来去找一个不存在（名字对不上）的热点；抢一次链路断一次，`ENETUNREACH` 就是这么刷出来的。
+- 修复：`isConnected()` 开头加 `if (AppState.connected) return true` —— 链路已经通了就认"已连接"，不再动 Wi-Fi。
+
+## 2. 调试中顺带查清的事
+- 平板 `androidshare.xml` 里的 `host` 会被 App 自己改写：一旦链路用某个地址连过一次，`startLink()` 就把 `s.host = host` 落盘。这次调试里手工写进去的 `192.168.3.108` 被改成了 `192.168.3.1`（家用路由器的网关），于是重连一直打网关的 7303 —— 说明"host 落地"没有区分"热点网段的目标"和"随手抓到的地址"，G2 修的时候要一起收。
+- 结论不变：G2（热点名/口令对不上）仍是"重装后连不上"的第一因，本轮没动。
+
+## 3. 状态
+- 已编译、已装平板。
+- 因 G2 未修，围栏修复版仍差一次真机传输截图；其它三项（卡片居中、百分比递增、未完成不许关窗）在上一版已实测成立。

@@ -44,4 +44,41 @@ object FileLink {
             false
         }
     }
+
+    /**
+     * 带背压的发送：链路发送队列满时**等一会儿再发**，而不是把这一块丢掉。
+     *
+     * 原来 [send] 是非阻塞入队（CshrConn 的队列 64 帧深），传大文件时发送方一秒能塞几百个
+     * 64KiB 块，队列瞬间满，`send` 返回 false，两侧都当成"发送失败"直接把传输判死：
+     *  - 平板推文件：推到 4MB 左右就报"搬运失败"（手机还没收到 PUT）；
+     *  - 手机发文件：中间少几块，落盘的文件是坏的。
+     * 丢帧比慢更糟——慢只是等，丢帧等于悄悄改坏数据。这里改成自旋等队列腾位置，
+     * 只有链路真的没了（sender 被置空）或等超时才返回 false。
+     */
+    fun sendWait(payload: ByteArray, timeoutMs: Long = 20_000): Boolean {
+        var cur = sender ?: return false
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (true) {
+            if (sender !== cur) {
+                // 链路重连会换 sender；换了就用新的，变成 null 说明断了
+                cur = sender ?: return false
+            }
+            val ok = try {
+                cur(CshrFrame.DATA, payload)
+            } catch (t: Throwable) {
+                Log.w(TAG, "文件帧发送异常", t)
+                false
+            }
+            if (ok) return true
+            if (System.currentTimeMillis() > deadline) {
+                Log.w(TAG, "发送队列一直满，${timeoutMs}ms 后放弃 ${payload.size} 字节")
+                return false
+            }
+            try {
+                Thread.sleep(3)
+            } catch (e: InterruptedException) {
+                return false
+            }
+        }
+    }
 }

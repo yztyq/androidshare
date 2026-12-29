@@ -237,6 +237,19 @@ class FileManagerPanel(val ctx: Context, private val host: Host) {
     private lateinit var right: Pane
     private lateinit var status: TextView
 
+    /** 窗口正中那块传输浮层：写着"正在复制 xxx" + 一条横向进度 + 百分比。 */
+    private lateinit var txPanel: View
+    private lateinit var txTitle: TextView
+    private lateinit var txBar: android.widget.ProgressBar
+    private lateinit var txText: TextView
+
+    /** 卡片本体（根 FrameLayout 里那层 LinearLayout）：围栏时按原位摆回去。 */
+    private lateinit var card: View
+
+    /** 围栏前的窗口坐标：解锁时原样还回去。 */
+    private var fenceX = 0
+    private var fenceY = 0
+
     /** 顶部按钮作用在哪一栏。 */
     private var active: Pane? = null
 
@@ -246,6 +259,9 @@ class FileManagerPanel(val ctx: Context, private val host: Host) {
     /** 正在传的东西：非空时界面上的动作按钮全部忽略，避免同一份文件被搬两次。 */
     @Volatile
     private var busy = false
+
+    /** 传输浮层的代次：收尾的延迟任务只对"自己那一趟"生效，避免把新一趟的卡片/锁误撤。 */
+    private var txToken = 0
 
     /** 根目录请求正在飞。onCreate 刚发一次、onResume 又发一次 → 手机上看到两条 ROOTS。 */
     @Volatile
@@ -266,6 +282,12 @@ class FileManagerPanel(val ctx: Context, private val host: Host) {
         setupDrag()
 
         status = findViewById(R.id.tv_status)
+        txPanel = findViewById(R.id.tx_panel)
+        card = findViewById(R.id.fm_card)
+        txTitle = findViewById(R.id.tx_title)
+        txBar = findViewById(R.id.tx_bar)
+        txText = findViewById(R.id.tx_text)
+        txPanel.visibility = View.GONE
         left = Pane(
             findViewById(R.id.left_list),
             findViewById(R.id.left_title),
@@ -296,9 +318,9 @@ class FileManagerPanel(val ctx: Context, private val host: Host) {
         buildOps()
         setActive(right)
 
-        findViewById<View>(R.id.btn_close).setOnClickListener { host.closeWindow() }
-        findViewById<View>(R.id.btn_back).setOnClickListener { host.closeWindow() }
-        findViewById<View>(R.id.btn_min).setOnClickListener { toggleMinimize() }
+        findViewById<View>(R.id.btn_close).setOnClickListener { closeWindow() }
+        findViewById<View>(R.id.btn_back).setOnClickListener { closeWindow() }
+        findViewById<View>(R.id.btn_min).setOnClickListener { minimizeNow() }
 
         showLocalRoots()
         showRemoteRoots()
@@ -402,6 +424,27 @@ class FileManagerPanel(val ctx: Context, private val host: Host) {
      */
     private var minimized = false
 
+    /**
+     * 关窗。搬运进行中不让关 —— 关掉窗口会把承载它的前台 Service 一起带走，
+     * 传输线程活着但界面没了，用户看到的就是"传一半突然什么都没了"。
+     */
+    private fun closeWindow() {
+        if (busy) {
+            toast("正在传输，等这一趟完成（或超时）再关")
+            return
+        }
+        host.closeWindow()
+    }
+
+    /** 最小化。同样在搬运中拒绝：收成小球后两栏的进度卡片就没地方显示了。 */
+    private fun minimizeNow() {
+        if (busy) {
+            toast("正在传输，等这一趟完成（或超时）再最小化")
+            return
+        }
+        toggleMinimize()
+    }
+
     private fun toggleMinimize() {
         if (!minimized) {
             minimized = true
@@ -445,6 +488,8 @@ class FileManagerPanel(val ctx: Context, private val host: Host) {
         handle.setOnTouchListener { _, e ->
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    // 传输中窗口是铺满全屏的围栏，这时挪窗会把卡片位置也算歪，直接吃掉
+                    if (busy) return@setOnTouchListener true
                     downX = e.rawX
                     downY = e.rawY
                     startX = win.attributes.x
@@ -582,6 +627,10 @@ class FileManagerPanel(val ctx: Context, private val host: Host) {
         p.title.setOnClickListener { setActive(p) }
 
         p.list.setOnItemClickListener { _, _, position, _ ->
+            if (busy) {
+                toast("正在传输，先等这一趟完成（或超时）")
+                return@setOnItemClickListener
+            }
             setActive(p)
             val it0 = p.items.getOrNull(position) ?: return@setOnItemClickListener
             if (it0.dir) {
@@ -593,6 +642,10 @@ class FileManagerPanel(val ctx: Context, private val host: Host) {
             }
         }
         p.list.setOnItemLongClickListener { _, _, position, _ ->
+            if (busy) {
+                toast("正在传输，先等这一趟完成（或超时）")
+                return@setOnItemLongClickListener true
+            }
             setActive(p)
             val it0 = p.items.getOrNull(position) ?: return@setOnItemLongClickListener true
             p.selected = it0
@@ -682,6 +735,13 @@ class FileManagerPanel(val ctx: Context, private val host: Host) {
 
     /** 进目录。远端要过一次网络，必须放后台；代次防陈旧回填。 */
     private fun open(p: Pane, path: String) {
+        // 搬运进行中锁住导航：不许切目录、不许刷新到别处，等这一趟完成（或断开超时）再说。
+        // 传输线程结束后自己会调这里刷新一次，那时 busy 已经放开。
+        if (busy) {
+            FileLog.i(TAG, "搬运中忽略导航 → $path")
+            toast("正在传输，先等这一趟完成（或超时）")
+            return
+        }
         p.atRoots = false
         p.dir = path
         p.selected = null
@@ -757,13 +817,15 @@ class FileManagerPanel(val ctx: Context, private val host: Host) {
      * 当前层是不可点的，等于没有刷新入口，外部改动永远看不到。
      */
     private fun refreshActive() {
-        val p = active ?: right
-        val d = p.dir
-        if (d.isNullOrBlank()) {
-            if (p === left) showLocalRoots() else showRemoteRoots()
-        } else {
-            open(p, d)
+        if (busy) {
+            toast("正在传输，先等这一趟完成（或超时）")
+            return
         }
+        // 两栏一起重载：只刷"放大的那栏"时，收窄那栏停在"未连接手机"就点不动了，
+        // 看着像刷新按钮坏了（01:52 实测：右栏没拉上根，点刷新毫无反应）。
+        FileLog.i(TAG, "刷新两栏")
+        if (left.dir.isNullOrBlank()) showLocalRoots() else open(left, left.dir!!)
+        if (right.dir.isNullOrBlank()) showRemoteRoots() else open(right, right.dir!!)
     }
 
     private fun goUp() {
@@ -792,7 +854,7 @@ class FileManagerPanel(val ctx: Context, private val host: Host) {
             goUp()
             return
         }
-        host.closeWindow()
+        closeWindow()
     }
 
     // ------------------------------------------------------------ 传输
@@ -828,13 +890,99 @@ class FileManagerPanel(val ctx: Context, private val host: Host) {
             if (percent < 100 && now - tx.lastAt < 100) return
             tx.lastPercent = percent
             tx.lastAt = now
-            val text = if (percent >= 0) {
-                "${tx.label} $percent%（${sizeText(done.coerceAtMost(total))} / ${sizeText(total)}）"
+            val short = if (percent >= 0) {
+                "$percent%（${sizeText(done.coerceAtMost(total))} / ${sizeText(total)}）"
             } else {
-                "${tx.label} ${sizeText(done)}"
+                sizeText(done)
             }
-            post { if (busy) status.text = text }
+            post {
+                if (!busy) return@post
+                status.text = "${tx.label} $short"
+                txTitle.text = tx.label
+                txText.text = short
+                if (percent >= 0) txBar.progress = percent
+            }
         }
+    }
+
+    /** 搬运开始：窗口正中弹出进度卡片，同时把窗外触摸锁住。 */
+    private fun showTxPanel(label: String) {
+        txToken++
+        txTitle.text = label
+        txText.text = "0%"
+        txBar.progress = 0
+        txPanel.visibility = View.VISIBLE
+        fence(true)
+    }
+
+    /**
+     * 传输中的"触摸围栏"：窗口临时铺满全屏，卡片按原位摆回去。
+     *
+     * 先试过摘掉 `FLAG_NOT_TOUCH_MODAL`，真机不成立 —— overlay 是 NOT_FOCUSABLE，
+     * 摘了这个 flag 窗外点击照样漏给桌面（01:56 实测：传输中点窗外"设置"直接点开了投屏卡片）。
+     * 铺满全屏之后，窗口内、卡片外那圈空白由这个窗口自己消费，事件到不了桌面和别的 App，
+     * 这才是"没传完不许跳页"。解锁靠 [hideTxPanel] 里那次延迟调用，超时失败同样会走到。
+     */
+    private fun fence(on: Boolean) {
+        if (!::win.isInitialized || !::card.isInitialized) return
+        val a = win.attributes
+        if (on) {
+            fenceX = a.x
+            fenceY = a.y
+            a.width = android.view.WindowManager.LayoutParams.MATCH_PARENT
+            a.height = android.view.WindowManager.LayoutParams.MATCH_PARENT
+            a.x = 0
+            a.y = 0
+            win.attributes = a
+            layoutCard(fenceX, fenceY, full = false)
+            FileLog.i(TAG, "触摸围栏开：窗口全屏，卡片仍在 ($fenceX,$fenceY) ${winW}x$winH")
+        } else {
+            a.width = winW
+            a.height = winH
+            a.x = fenceX
+            a.y = fenceY
+            win.attributes = a
+            layoutCard(0, 0, full = true)
+            FileLog.i(TAG, "触摸围栏关：窗口 ${winW}x$winH 回到 ($fenceX,$fenceY)")
+        }
+    }
+
+    private fun layoutCard(x: Int, y: Int, full: Boolean) {
+        // 直接新建一份 LayoutParams：从 view 上取回旧的那份再改，真机上出现过
+        // "改了 width 但卡片仍被拉成整屏"（01:59 实测），新建最稳。
+        val lp = FrameLayout.LayoutParams(
+            if (full) FrameLayout.LayoutParams.MATCH_PARENT else winW,
+            if (full) FrameLayout.LayoutParams.MATCH_PARENT else winH,
+        )
+        lp.gravity = Gravity.TOP or Gravity.START
+        lp.leftMargin = if (full) 0 else x
+        lp.topMargin = if (full) 0 else y
+        card.layoutParams = lp
+        FileLog.i(TAG, "卡片重排 full=$full ${lp.width}x${lp.height} @(${lp.leftMargin},${lp.topMargin})")
+    }
+
+    /**
+     * 搬运结束：成功就把进度拉满写"已完成"，失败写"失败：原因"，然后收起卡片、解锁窗外触摸。
+     *
+     * 收起留了一点延迟（成功 900ms、失败 1.6s），让用户能看到最后的"已完成"再回列表；
+     * 失败时同时把状态栏也改成失败文案，这样即使卡片已经收起来，也知道这一趟为什么没成。
+     */
+    private fun hideTxPanel(ok: Boolean, reason: String? = null) {
+        if (ok) {
+            txBar.progress = 100
+            txText.text = "已完成"
+        } else {
+            txText.text = "失败" + if (!reason.isNullOrBlank()) "：$reason" else "：对方没有响应或超时"
+        }
+        FileLog.i(TAG, "进度卡片收回 ok=$ok reason=$reason")
+        val my = ++txToken
+        txPanel.postDelayed({
+            // 这期间又开了新的一趟：旧的收尾不能把新卡片关掉、更不能把刚上的锁解掉
+            if (my == txToken) {
+                txPanel.visibility = View.GONE
+                if (::win.isInitialized) fence(false)
+            }
+        }, if (ok) 900L else 1600L)
     }
 
     /** 本地目录整棵的字节数。 */
@@ -899,6 +1047,8 @@ class FileManagerPanel(val ctx: Context, private val host: Host) {
         }
         val label = if (move) "正在移动 ${src.name}" else "正在复制 ${src.name}"
         val tx = Tx(label, total)
+        // 窗口正中弹出进度卡片，同时锁住窗外触摸：这一趟没结束前别想跳到别的页面
+        showTxPanel(label)
         txTick(tx, 0L)
 
         Thread {
@@ -908,18 +1058,26 @@ class FileManagerPanel(val ctx: Context, private val host: Host) {
             }
             post {
                 busy = false
-                from.selected = null
-                from.dir?.let { open(from, it) }
-                open(to, destDir)
                 FileLog.i(TAG, "搬运${if (ok) "完成" else "失败"} ${src.name} 已传=${tx.done} 总=${tx.total}")
                 if (ok) {
-                    // 完成后状态栏写"已完成"，3 秒后回到常规的左右路径显示
+                    hideTxPanel(true)
+                    // 只有真的传完才回读两栏、跳到目标目录——没传完就刷新，
+                    // 会让人以为已经过去了，而且原来的选中状态和目录位置全丢
+                    from.selected = null
+                    from.dir?.let { open(from, it) }
+                    open(to, destDir)
                     showStatus(from, "已完成：${src.name}")
                     status.postDelayed({ if (!busy) showStatus(null) }, 3000)
+                    toast("已完成：${src.name}")
                 } else {
-                    showStatus(from, "失败：${src.name}")
+                    // 失败 / 超时：原地不动，保留选中与目录，状态栏写清传到了多少，方便直接重试
+                    val got = sizeText(tx.done)
+                    val all = if (tx.total > 0) sizeText(tx.total) else "未知"
+                    hideTxPanel(false, if (tx.done > 0) "只到 $got / $all，链路断开或超时" else "对方没有响应")
+                    showStatus(from, "未完成：${src.name} $got / $all，可再点一次重试")
+                    status.postDelayed({ if (!busy) showStatus(null) }, 8000)
+                    toast("未完成：${src.name}（$got / $all）")
                 }
-                toast(if (ok) "已完成：${src.name}" else "失败：${src.name}")
             }
         }.start()
     }
@@ -1367,6 +1525,12 @@ class FileManagerPanel(val ctx: Context, private val host: Host) {
             lp.topMargin = dp(5)
             tv.layoutParams = lp
             tv.setOnClickListener {
+                // 搬运中只放开"复制/移动"本身（会被 transfer 的 busy 挡掉并提示），
+                // 其它会改目录、改文件的操作一律拒绝：user 的要求是没完成不许跳到别的页面。
+                if (busy && tag != "copy" && tag != "move") {
+                    toast("正在传输，先等这一趟完成（或超时）")
+                    return@setOnClickListener
+                }
                 val p = active ?: return@setOnClickListener
                 when (tag) {
                     "up" -> goUp()

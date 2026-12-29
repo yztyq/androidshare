@@ -229,7 +229,7 @@ object FileClient {
     ): Boolean {
         val size = src.length()
         val reqId = FileLink.nextReqId()
-        if (!FileLink.send(FileMsg.encodePut(FileMsg.Put(reqId, remote, size)))) return false
+        if (!FileLink.sendWait(FileMsg.encodePut(FileMsg.Put(reqId, remote, size)))) return false
 
         var sent = 0L
         try {
@@ -244,7 +244,9 @@ object FileClient {
                         read += n
                     }
                     if (read <= 0) break
-                    if (!FileLink.send(FileMsg.encodeChunk(FileMsg.Chunk(reqId, seq, false, buf.copyOf(read))))) {
+                    // 用带背压的发送：队列满就等，不丢块，否则手机端收到的是一份缺块的文件
+                    if (!FileLink.sendWait(FileMsg.encodeChunk(FileMsg.Chunk(reqId, seq, false, buf.copyOf(read))))) {
+                        FileLog.w(TAG, "推送到 ${sent}B 时链路发送超时")
                         return false
                     }
                     sent += read
@@ -257,7 +259,7 @@ object FileClient {
             FileLog.e(TAG, "读取源文件失败 ${src.path}", t)
             return false
         }
-        if (!FileLink.send(FileMsg.encodeEnd(reqId))) return false
+        if (!FileLink.sendWait(FileMsg.encodeEnd(reqId))) return false
 
         val p = Pending()
         pend[reqId] = p

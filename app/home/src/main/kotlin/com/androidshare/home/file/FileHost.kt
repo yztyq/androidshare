@@ -43,12 +43,54 @@ object FileHost {
     /** 正在接收的上传会话：reqId -> 落在哪、写到哪。 */
     private class Session(val target: File, val out: OutputStream, val declared: Long) {
         var written = 0L
+
+        /** 最后一次收到 CHUNK 的时间，用来收掉对端半路放弃的会话。 */
+        var lastAt = System.currentTimeMillis()
     }
 
     private val sessions = ConcurrentHashMap<Int, Session>()
 
+    /** 多久没收到下一块就认定对端已经放弃。 */
+    private const val UPLOAD_IDLE_MS = 30_000L
+
+    @Volatile
+    private var reaperOn = false
+
     fun attach(context: Context) {
         ctx = context.applicationContext
+        startReaper()
+    }
+
+    /**
+     * 收掉"传了一半没下文"的上传会话。
+     *
+     * 平板侧链路断了或传输出错时不会再发 END，原来这条会话就一直挂在 map 里，
+     * 文件句柄不关、半截文件留在手机目录里（用户会以为传完了，其实缺一截）。
+     * 这里按"30 秒没有新块"判定放弃，关流并删掉半截文件。
+     */
+    private fun startReaper() {
+        if (reaperOn) return
+        reaperOn = true
+        Thread({
+            while (true) {
+                try {
+                    Thread.sleep(5_000)
+                } catch (e: InterruptedException) {
+                    break
+                }
+                val now = System.currentTimeMillis()
+                for ((id, s) in sessions) {
+                    if (now - s.lastAt < UPLOAD_IDLE_MS) continue
+                    if (!sessions.remove(id, s)) continue
+                    runCatching { s.out.close() }
+                    runCatching { s.target.delete() }
+                    FileLog.w(
+                        TAG,
+                        "上传 ${s.target.name} ${UPLOAD_IDLE_MS}ms 无数据（对端已放弃），删掉半截文件 ${s.written}/${s.declared}",
+                    )
+                }
+            }
+        }, "as-file-upload-reaper").apply { isDaemon = true }.start()
     }
 
     /** 链路层收到 DATA 帧后，先问 [FileMsg.isFileOp]，是文件帧就丢进来。 */
@@ -163,19 +205,20 @@ object FileHost {
                     }
                     if (read <= 0) {
                         // 空文件也要发一帧，否则平板侧等不到结束标志
-                        val ok = FileLink.send(FileMsg.encodeChunk(FileMsg.Chunk(reqId, seq, true, ByteArray(0))))
+                        val ok = FileLink.sendWait(FileMsg.encodeChunk(FileMsg.Chunk(reqId, seq, true, ByteArray(0))))
                         if (!ok) throw IOException("发送失败")
                         return
                     }
                     // 还没到文件尾：只有下一次读到 EOF 才知道这是最后一块，
                     // 所以这里先按"可能还有"发，末块在下一轮用 0 字节补一帧更省事——
                     // 简单起见直接整块发，末尾读到 EOF 时再补一帧空 last。
-                    val ok = FileLink.send(FileMsg.encodeChunk(FileMsg.Chunk(reqId, seq, false, buf.copyOf(read))))
+                    // 背部压力：链路队列满时等，而不是丢块（丢块＝平板收到坏文件）
+                    val ok = FileLink.sendWait(FileMsg.encodeChunk(FileMsg.Chunk(reqId, seq, false, buf.copyOf(read))))
                     if (!ok) throw IOException("发送失败")
                     seq = (seq + 1) and 0xFFFF
                     if (read < buf.size) break
                 }
-                FileLink.send(FileMsg.encodeChunk(FileMsg.Chunk(reqId, seq, true, ByteArray(0))))
+                FileLink.sendWait(FileMsg.encodeChunk(FileMsg.Chunk(reqId, seq, true, ByteArray(0))))
             }
             FileLog.i(TAG, "已发送 ${f.name} ${f.length()} 字节")
         } catch (t: Throwable) {
@@ -210,6 +253,7 @@ object FileHost {
             FileMsg.OP_FILE_CHUNK -> {
                 val c = runCatching { FileMsg.decodeChunk(payload) }.getOrNull() ?: return
                 val s = sessions[c.reqId] ?: return
+                s.lastAt = System.currentTimeMillis()
                 if (c.data.isNotEmpty()) {
                     s.out.write(c.data)
                     s.written += c.data.size
