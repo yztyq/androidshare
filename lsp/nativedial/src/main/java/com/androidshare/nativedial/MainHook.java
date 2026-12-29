@@ -20,6 +20,7 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.RelativeLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -78,6 +79,10 @@ public class MainHook implements IXposedHookLoadPackage {
 
     private static final String TAG_DIAL_BTN = "as_alsim_dial_btn";
     private static final String TAG_SMS_BTN = "as_alsim_sms_btn";
+    /** 联系人详情页「拨号 | 短信」那一排里的第三栏。 */
+    private static final String TAG_DETAIL_BTN = "as_alsim_detail_btn";
+    /** 通话记录 / 联系人列表每一行右侧那枚（贴着 call_time 左边）。 */
+    private static final String TAG_ROW_BTN = "as_alsim_row_btn";
     private static final String TAG_STATUS = "as_alsim_status";
 
     /**
@@ -152,12 +157,16 @@ public class MainHook implements IXposedHookLoadPackage {
                     if (!low.contains("contacts") && !low.contains("dialer")) {
                         return;
                     }
+                    // 布局变化时补详情页 / 通话记录行（切入 tab、滚动、点开联系人都算）
+                    watchLayout(a, TAG_DIAL_BTN, "dial_btn_panel", true);
                     injectAlsim(a, TAG_DIAL_BTN, "dial_btn_panel", true);
                 } else {
                     if (!cn.contains("Conversation")) {
                         return;
                     }
-                    injectAlsim(a, TAG_SMS_BTN, "send_btn_layout", false);
+                    watchLayout(a, TAG_SMS_BTN, "send_btn_layout", false);
+                    injectSmsBtn(a);
+                    return;
                 }
             }
         });
@@ -165,6 +174,48 @@ public class MainHook implements IXposedHookLoadPackage {
     }
 
     // ------------------------------------------------------------ 注入
+
+    /**
+     * 详情页、通话记录的 ALsim 不能只靠 onResume 之后那 30 秒的轮询：
+     * 用户可能过一会儿才切到「通话记录」tab，或者才点开某个联系人，那时轮询早停了。
+     * 于是挂一个全局布局回调，每次布局（切 tab、滚动、进详情页）都试一次注入，
+     * 已经注入过的按钮自己会跳过，代价只有几次 findViewById。
+     */
+    private static final java.util.WeakHashMap<View, android.view.ViewTreeObserver.OnGlobalLayoutListener>
+            LAYOUT_WATCH = new java.util.WeakHashMap<>();
+
+    private void watchLayout(final Activity a, final String tag, final String anchorName,
+                             final boolean dialer) {
+        final View decor;
+        try {
+            decor = a.getWindow() != null ? a.getWindow().getDecorView() : null;
+        } catch (Throwable t) {
+            return;
+        }
+        if (decor == null || LAYOUT_WATCH.containsKey(decor)) {
+            return;
+        }
+        android.view.ViewTreeObserver.OnGlobalLayoutListener l =
+                new android.view.ViewTreeObserver.OnGlobalLayoutListener() {
+                    @Override
+                    public void onGlobalLayout() {
+                        if (off()) {
+                            return;
+                        }
+                        try {
+                            if (dialer) {
+                                injectOnce(a, tag, anchorName, true);
+                                injectExtras(a);
+                            } else {
+                                injectSmsBtn(a);
+                            }
+                        } catch (Throwable ignore) {
+                        }
+                    }
+                };
+        LAYOUT_WATCH.put(decor, l);
+        decor.getViewTreeObserver().addOnGlobalLayoutListener(l);
+    }
 
     private void injectAlsim(final Activity a, final String tag, final String anchorName,
                              final boolean dialer) {
@@ -181,6 +232,11 @@ public class MainHook implements IXposedHookLoadPackage {
                 boolean done = false;
                 try {
                     done = injectOnce(a, tag, anchorName, dialer);
+                    // 「能拨号的地方都要有 ALsim」：联系人详情页、通话记录每一行
+                    // 跟拨号盘不是同一个锚点，每轮顺带补一次（已注入过的会自己跳过）。
+                    if (dialer) {
+                        injectExtras(a);
+                    }
                 } catch (Throwable t) {
                     XposedBridge.log("[nativedial] 注入失败：" + t);
                     return;
@@ -201,9 +257,6 @@ public class MainHook implements IXposedHookLoadPackage {
     private boolean injectOnce(Activity a, String tag, String anchorName, boolean dialer) {
         String pkg = a.getPackageName();
         ViewGroup root = (ViewGroup) a.getWindow().getDecorView();
-        if (findByTag(root, tag) != null) {
-            return true; // 已经注入过
-        }
         int id = a.getResources().getIdentifier(anchorName, "id", pkg);
         if (id == 0) {
             XposedBridge.log("[nativedial] 找不到锚点 id " + anchorName);
@@ -213,51 +266,76 @@ public class MainHook implements IXposedHookLoadPackage {
         if (anchor == null || anchor.getWidth() == 0) {
             return false; // 还没布局完，等下一次
         }
+        // 按「同一个父容器」去重，而不是全树去重：
+        // 通话记录每一行都有自己的拨号块，行行都要有一枚；但同一排绝不能插两枚。
+        ViewGroup par = anchor.getParent() instanceof ViewGroup
+                ? (ViewGroup) anchor.getParent() : null;
+        if (par != null && par.findViewWithTag(tag) != null) {
+            return true;
+        }
+        if (par == null && findByTag(root, tag) != null) {
+            return true;
+        }
 
-        int w = dp(a, dialer ? 84 : 88);
-        int hgt = Math.max(dp(a, 44), anchor.getHeight());
+        // 图标做得轻一点：列表行里 4 枚 84dp 蓝块太压人，缩到 72dp、圆角 8、字号 12
+        int w = dp(a, 72);
+        int hgt = Math.min(Math.max(dp(a, 38), 0), anchor.getHeight() > 0 ? anchor.getHeight() : dp(a, 40));
         TextView btn = new TextView(a);
         btn.setTag(tag);
         btn.setText("ALsim");
         btn.setTextColor(Color.WHITE);
-        btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         btn.setGravity(Gravity.CENTER);
         btn.setTypeface(null, android.graphics.Typeface.BOLD);
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(BRAND);
-        bg.setCornerRadius(dp(a, 10));
+        bg.setCornerRadius(dp(a, 8));
         bg.setStroke(dp(a, 2), 0xFF1A4FC4);
         btn.setBackground(bg);
-        btn.setElevation(dp(a, 4));
+        btn.setElevation(dp(a, 3));
 
         btn.setOnClickListener(dialer ? dialClick(a) : smsClick(a));
 
         int[] loc = new int[2];
         anchor.getLocationInWindow(loc);
 
-        if (dialer) {
-            // 拨号盘：直接插进「通话」键所在的那一排（横向 LinearLayout），放在绿键左边。
-            // 之前是往 DecorView 里按窗口绝对坐标摆，布局一稳就被挤到下一行去、还压住
-            // 底部"通话/联系人"标签（用户 03:05 截图报的问题），所以改成真进同一排。
-            ViewGroup par = anchor.getParent() instanceof ViewGroup
-                    ? (ViewGroup) anchor.getParent() : null;
-            if (par instanceof LinearLayout
-                    && ((LinearLayout) par).getOrientation() == LinearLayout.HORIZONTAL) {
-                LinearLayout.LayoutParams t =
-                        new LinearLayout.LayoutParams(w, ViewGroup.LayoutParams.MATCH_PARENT);
-                t.setMarginStart(dp(a, 8));
-                t.setMarginEnd(dp(a, 8));
-                par.addView(btn, Math.max(0, par.indexOfChild(anchor)), t);
-                XposedBridge.log("[nativedial] 注入 " + tag + " 到绿键左侧同一排，父=" + par.getClass().getSimpleName());
-                return true;
+        // 首选：真正插进锚点所在那一排，跟原生按钮同尺寸、同基线，不靠坐标硬摆。
+        if (par instanceof LinearLayout
+                && ((LinearLayout) par).getOrientation() == LinearLayout.HORIZONTAL) {
+            LinearLayout row = (LinearLayout) par;
+            ViewGroup.LayoutParams alp = anchor.getLayoutParams();
+            float weight = alp instanceof LinearLayout.LayoutParams
+                    ? ((LinearLayout.LayoutParams) alp).weight : 0f;
+            int ah = alp != null && alp.height > 0 ? alp.height : ViewGroup.LayoutParams.MATCH_PARENT;
+            LinearLayout.LayoutParams t;
+            if (weight > 0f) {
+                // 联系人详情那种「拨号 | 短信」各占一半的排：给 ALsim 同样的权重，
+                // 三栏自然均分，不会再挤在中间贴着拨号键（用户 03:45 红框标的就是这个）。
+                t = new LinearLayout.LayoutParams(0, ah, weight);
+            } else {
+                int aw = w;
+                t = new LinearLayout.LayoutParams(aw, Math.min(ah, dp(a, 48)));
             }
+            t.gravity = Gravity.CENTER_VERTICAL;
+            t.setMarginStart(dp(a, 6));
+            t.setMarginEnd(dp(a, 6));
+            if (dialer) {
+                // 拨号盘：放绿键左边；联系人详情 / 通话记录：排到该排末尾（拨号 · 短信 · ALsim）
+                int at = row.indexOfChild(anchor);
+                row.addView(btn, weight > 0f ? row.getChildCount() : Math.max(0, at), t);
+            } else {
+                row.addView(btn, Math.max(0, row.indexOfChild(anchor)), t);
+            }
+            XposedBridge.log("[nativedial] 注入 " + tag + " 同排 weight=" + weight
+                    + " 父=" + row.getClass().getSimpleName());
+            return true;
         }
 
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(w, hgt);
         lp.gravity = Gravity.TOP | Gravity.LEFT;
         if (dialer) {
             // 兜底：父容器不是横向排（有的 ROM 用 ConstraintLayout/FrameLayout 叠），
-            // 退回按窗口坐标贴绿键左侧
+            // 退回按窗口坐标贴锚点左侧
             lp.leftMargin = Math.max(0, loc[0] - w - dp(a, 10));
             lp.topMargin = loc[1] + (anchor.getHeight() - hgt) / 2;
         } else {
@@ -269,6 +347,228 @@ public class MainHook implements IXposedHookLoadPackage {
         XposedBridge.log("[nativedial] 注入 " + tag + " @" + loc[0] + "," + loc[1]
                 + " 锚点=" + anchorName);
         return true;
+    }
+
+    /**
+     * 短信会话页的 ALsim：插进输入框那一排（附件 | 输入框 | ALsim | 发送），
+     * 与发送键同高、贴着它左边，不再像旧版那样靠绝对坐标飘在输入框上方。
+     *
+     * 实测层级：`message_compose_view_container`(LinearLayout) 里依次是
+     * `attach_button_layout`、`compose_message_edit_layout`(权重撑满)、
+     * `send_pan_layout`(发送键)。所以插在 send_pan 前、等高即可，输入框自己会让位。
+     */
+    private boolean injectSmsBtn(Activity a) {
+        String pkg = a.getPackageName();
+        ViewGroup root;
+        try {
+            root = (ViewGroup) a.getWindow().getDecorView();
+        } catch (Throwable t) {
+            return true;
+        }
+        if (findByTag(root, TAG_SMS_BTN) != null) {
+            return true;
+        }
+        int idPan = a.getResources().getIdentifier("send_pan_layout", "id", pkg);
+        if (idPan == 0) {
+            return true;
+        }
+        View sendPan = a.findViewById(idPan);
+        if (sendPan == null || sendPan.getHeight() <= 0) {
+            return false; // 还没布局出来，等下一次布局回调
+        }
+        ViewGroup par = sendPan.getParent() instanceof ViewGroup
+                ? (ViewGroup) sendPan.getParent() : null;
+        if (!(par instanceof LinearLayout)) {
+            return true;
+        }
+        LinearLayout row = (LinearLayout) par;
+        TextView btn = makeBtn(a, TAG_SMS_BTN, "ALsim", 12f, 12);
+        LinearLayout.LayoutParams t =
+                new LinearLayout.LayoutParams(dp(a, 70), sendPan.getHeight());
+        t.gravity = Gravity.CENTER_VERTICAL;
+        t.setMarginStart(dp(a, 4));
+        t.setMarginEnd(dp(a, 4));
+        row.addView(btn, row.indexOfChild(sendPan), t);
+        btn.setOnClickListener(smsClick(a));
+        XposedBridge.log("[nativedial] 注入 as_alsim_sms_btn：输入框那一排、贴发送键左侧");
+        return true;
+    }
+
+
+    /**
+     * 联系人详情页 + 通话记录每一行：这两处也是「能拨号的地方」，用户 2026-12-30 03:45
+     * 明确要求都放 ALsim，并且位置要照系统按钮的排布重新摆。
+     *
+     * 实测的层级（平板 2944×1840，ColorOS 10）：
+     *  - 详情页：`detail_header_bottom_layout`(LinearLayout) 里并排 `layout_call`(拨号)
+     *    和 `layout_sms`(短信)，两个按钮各占一半。所以我们插**第三栏**、同样 weight=1，
+     *    三等分；旧版给的是固定 72dp，才会在红框那处挤在中间压住「拨号」两个字。
+     *  - 通话记录每一行是 `primary_action_view`(RelativeLayout)，右侧依次是
+     *    `call_time` 和 `secondary_action_icon`。ALsim 钉在「时间列左边」的同一横向位置
+     *    （按右端预留宽度算，不随「03:56 / 昨天」的文本宽窄浮动），垂直居中，
+     *    既不压号码也不压时间，各行按钮还能对齐成一列。
+     */
+    private void injectExtras(final Activity a) {
+        String pkg = a.getPackageName();
+        ViewGroup root;
+        try {
+            root = (ViewGroup) a.getWindow().getDecorView();
+        } catch (Throwable t) {
+            return;
+        }
+
+        // ---------------- 详情页：拨号 | ALsim | 短信
+        try {
+            int idCall = a.getResources().getIdentifier("layout_call", "id", pkg);
+            if (idCall != 0) {
+                View call = a.findViewById(idCall);
+                ViewGroup par = call != null && call.getParent() instanceof ViewGroup
+                        ? (ViewGroup) call.getParent() : null;
+                if (call != null && par instanceof LinearLayout && call.getWidth() > 0
+                        && par.findViewWithTag(TAG_DETAIL_BTN) == null) {
+                    LinearLayout row = (LinearLayout) par;
+                    TextView btn = makeBtn(a, TAG_DETAIL_BTN, "ALsim", 14f, 10);
+                    LinearLayout.LayoutParams ref = call.getLayoutParams()
+                            instanceof LinearLayout.LayoutParams
+                            ? (LinearLayout.LayoutParams) call.getLayoutParams() : null;
+                    int hgt = call.getHeight() > 0 ? call.getHeight() : dp(a, 44);
+                    LinearLayout.LayoutParams t = new LinearLayout.LayoutParams(0, hgt, 1f);
+                    t.gravity = Gravity.CENTER_VERTICAL;
+                    t.setMarginStart(dp(a, 9));
+                    t.setMarginEnd(dp(a, 9));
+                    int at = Math.min(row.getChildCount(), row.indexOfChild(call) + 1);
+                    row.addView(btn, at, t);
+                    btn.setOnClickListener(dialClickUi(a));
+                    XposedBridge.log("[nativedial] 注入详情页 ALsim（拨号 | ALsim | 短信 三等分）");
+                }
+            }
+        } catch (Throwable t) {
+            XposedBridge.log("[nativedial] 详情页注入失败：" + t);
+        }
+
+        // ---------------- 通话记录 / 联系人列表每一行
+        try {
+            int idRow = a.getResources().getIdentifier("primary_action_view", "id", pkg);
+            int idTime = a.getResources().getIdentifier("call_time", "id", pkg);
+            if (idRow != 0) {
+                ArrayList<View> rows = new ArrayList<>();
+                collectById(root, idRow, rows);
+                for (View row : rows) {
+                    if (!(row instanceof ViewGroup) || row.getWidth() <= 0) {
+                        continue;
+                    }
+                    ViewGroup rl = (ViewGroup) row;
+                    if (rl.findViewWithTag(TAG_ROW_BTN) != null) {
+                        continue;
+                    }
+                    String num = numberInRow(rl);
+                    if (num.length() < 3) {
+                        continue; // 这一行没有号码（比如分组标题），不加
+                    }
+                    TextView btn = makeBtn(a, TAG_ROW_BTN, "ALsim", 12f, 8);
+                    RelativeLayout.LayoutParams t =
+                            new RelativeLayout.LayoutParams(dp(a, 58), dp(a, 36));
+                    t.addRule(RelativeLayout.CENTER_VERTICAL);
+                    View time = idTime != 0 ? rl.findViewById(idTime) : null;
+                    if (time != null) {
+                        // 对齐成一列：钉在「时间列左边」的同一个横向位置，不跟着
+                        // 「03:56」「昨天」的文本宽度左右浮动（用户原话：加了要对齐）。
+                        t.addRule(RelativeLayout.ALIGN_PARENT_START);
+                        int rowW = rl.getWidth();
+                        // 从行右端往里预留：行右留白 + i 图标 + 时间 + 间距 + 按钮
+                        int secW = 0;
+                        int edge = 0;
+                        int idSec = a.getResources().getIdentifier(
+                                "secondary_action_icon", "id", pkg);
+                        if (idSec != 0) {
+                            View sec = rl.findViewById(idSec);
+                            if (sec != null && sec.getWidth() > 0) {
+                                secW = sec.getWidth();
+                                edge = Math.max(0, rowW - sec.getRight());
+                            }
+                        }
+                        int tw = Math.max(time.getWidth(), dp(a, 35));
+                        int gap = dp(a, 8);
+                        int reserve = edge + secW + tw + gap + dp(a, 58);
+                        t.setMarginStart(Math.max(dp(a, 100), rowW - reserve));
+                    } else {
+                        t.addRule(RelativeLayout.ALIGN_PARENT_END);
+                        t.setMarginEnd(dp(a, 100));
+                    }
+                    rl.addView(btn, t);
+                    btn.setOnClickListener(dialClickNumber(a, num));
+                }
+            }
+        } catch (Throwable t) {
+            XposedBridge.log("[nativedial] 通话记录注入失败：" + t);
+        }
+    }
+
+    /** 统一按钮样式：品牌色胶囊 + 2dp 描边 + 粗体白字，跟拨号盘那枚是同一个样子。 */
+    private TextView makeBtn(Activity a, String tag, String text, float sp, int radiusDp) {
+        TextView btn = new TextView(a);
+        btn.setTag(tag);
+        btn.setText(text);
+        btn.setTextColor(Color.WHITE);
+        btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
+        btn.setGravity(Gravity.CENTER);
+        btn.setTypeface(null, android.graphics.Typeface.BOLD);
+        btn.setIncludeFontPadding(false);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(BRAND);
+        bg.setCornerRadius(dp(a, radiusDp));
+        bg.setStroke(dp(a, 2), 0xFF1A4FC4);
+        btn.setBackground(bg);
+        btn.setElevation(dp(a, 3));
+        return btn;
+    }
+
+    /** 行里那一串号码（`number` TextView，例如「183 1447 3503」）。 */
+    private String numberInRow(ViewGroup row) {
+        try {
+            int id = row.getResources().getIdentifier("number", "id",
+                    row.getContext().getPackageName());
+            if (id != 0) {
+                View v = row.findViewById(id);
+                if (v instanceof TextView) {
+                    String s = clean(((TextView) v).getText().toString());
+                    if (s.length() >= 3 && s.length() <= 20) {
+                        return s;
+                    }
+                }
+            }
+        } catch (Throwable ignore) {
+        }
+        return "";
+    }
+
+    /** 详情页那种「号码写在页面里、不在输入框」的场景：点的时候从界面捞。 */
+    private View.OnClickListener dialClickUi(final Activity a) {
+        return new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                String number = numberFromUi(a);
+                if (number == null || number.length() < 3) {
+                    tip(a, "这一页没读到号码，去拨号盘用 ALsim");
+                    return;
+                }
+                send(a, ACTION_DIAL, number, null);
+                tip(a, "ALsim 正在用手机的卡呼叫 " + number);
+                XposedBridge.log("[nativedial] ALsim 呼出（详情页）→ " + mask(number));
+            }
+        };
+    }
+
+    /** 通话记录行：号码注入时就绑好，点哪行呼哪行，不受滚动影响。 */
+    private View.OnClickListener dialClickNumber(final Activity a, final String number) {
+        return new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                send(a, ACTION_DIAL, number, null);
+                tip(a, "ALsim 正在用手机的卡呼叫 " + number);
+                XposedBridge.log("[nativedial] ALsim 呼出（记录行）→ " + mask(number));
+            }
+        };
     }
 
     /**
@@ -316,6 +616,12 @@ public class MainHook implements IXposedHookLoadPackage {
             @Override
             public void onClick(View v) {
                 String dest = recipientsOf(a);
+                if (dest == null || dest.isEmpty()) {
+                    dest = numberFromUi(a);
+                    if (!dest.isEmpty()) {
+                        XposedBridge.log("[nativedial] 号码改从界面取：" + mask(dest));
+                    }
+                }
                 String body = textOf(a, "compose_message_text");
                 if (dest == null || dest.isEmpty()) {
                     tip(a, "没取到会话号码，请用原生发送");
@@ -331,6 +637,91 @@ public class MainHook implements IXposedHookLoadPackage {
                         + " " + body.length() + " 字");
             }
         };
+    }
+
+    /**
+     * 从当前界面把收件人号码捞出来。
+     *
+     * ColorOS 的会话页不是 Bugle 那套（`mConversation` 根本不存在，03:45 实测点 ALsim
+     * 只弹「没取到会话号码」），但标题下面那行一定写着号码，比如「183 1447 3503 云南昆明」。
+     * 所以做三层兜底：Intent 里的 address → 全树 TextView 文本里按号码形态挑。
+     */
+    private String numberFromUi(Activity a) {
+        try {
+            Intent it = a.getIntent();
+            if (it != null) {
+                for (String k : new String[]{"address", "number", "phone", "recipient"}) {
+                    String v = it.getStringExtra(k);
+                    if (v != null) {
+                        String d = clean(v);
+                        if (d.length() >= 5) {
+                            return d;
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignore) {
+        }
+        ArrayList<String> texts = new ArrayList<>();
+        try {
+            collectTexts((ViewGroup) a.getWindow().getDecorView(), texts);
+        } catch (Throwable ignore) {
+        }
+        // 第一轮只认手机号（允许 3-4-4 的空格/横线分组），时间、电量这些不可能命中
+        java.util.regex.Pattern mob =
+                java.util.regex.Pattern.compile("(?:\\+?86)?1[3-9]\\d[\\s-]?\\d{4}[\\s-]?\\d{4}");
+        for (String t : texts) {
+            if (t == null) {
+                continue;
+            }
+            java.util.regex.Matcher m = mob.matcher(t);
+            if (m.find()) {
+                String d = clean(m.group());
+                if (d.startsWith("86") && d.length() > 11) {
+                    d = d.substring(2);
+                }
+                return d;
+            }
+        }
+        // 第二轮：整段文本本身就是一个号码。ColorOS 短信会话标题区第二行只写「10086」
+        // 这种短号（实测 [852,148][2574,186]），11 位手机号正则抓不到，所以这里放宽到
+        // 5–20 位纯数字；要求去掉空格/横线后**整段**全是数字，时间（03:59）、
+        // 日期（2026/12/30）、电量（88%）这些都不会误命中。
+        for (String t : texts) {
+            if (t == null) {
+                continue;
+            }
+            String d = clean(t);
+            if (d.length() < 5 || d.length() > 20) {
+                continue;
+            }
+            boolean allDigits = true;
+            for (int i = 0; i < d.length(); i++) {
+                if (!Character.isDigit(d.charAt(i))) {
+                    allDigits = false;
+                    break;
+                }
+            }
+            if (allDigits) {
+                return d;
+            }
+        }
+        return "";
+    }
+
+    private static void collectTexts(ViewGroup root, ArrayList<String> out) {
+        for (int i = 0; i < root.getChildCount(); i++) {
+            View c = root.getChildAt(i);
+            if (c instanceof TextView && c.getVisibility() == View.VISIBLE) {
+                CharSequence t = ((TextView) c).getText();
+                if (t != null && t.length() > 0 && t.length() <= 32) {
+                    out.add(t.toString());
+                }
+            }
+            if (c instanceof ViewGroup) {
+                collectTexts((ViewGroup) c, out);
+            }
+        }
     }
 
     private void send(Context ctx, String action, String number, String body) {

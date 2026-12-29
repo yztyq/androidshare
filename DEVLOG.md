@@ -667,3 +667,21 @@ F6-B1 平板下行通话没声音、F8 网络共享 root、F3 投屏中途重连
 - 行为改为：首页点「通信共享」→ `Intent(ACTION_DIAL)` 直接进**系统拨号器**，ALsim 键就在那排（实测前台 `com.android.contacts/DialtactsActivityAlias`，底部「ALsim · 绿键 · 退格」齐全）。
 - 保留：`InCallActivity`（来电/通话中界面仍要它）、`SmsReceiver/MmsReceiver/SmsStore`（短信仍收进本地库，暂时没有界面读）。
 - 副作用：不再申请默认电话 / 默认短信角色，装完不会再把系统电话或短信抢过去。
+
+### 2026-12-30 04:05 能拨号的地方都加 ALsim（详情页第三栏 / 通话记录一列对齐）+ 短信 ALsim 挪进输入框那一排、短号取号
+
+| Bug 效果 | Bug 原因 | 修复部分 |
+| --- | --- | --- |
+| 联系人详情页、通话记录每一行都没有 ALsim，只有拨号盘有 | 注入只认单一锚点 `dial_btn_panel`，其它界面根本不命中 | `MainHook.injectExtras()`：详情页插进 `detail_header_bottom_layout` 第三栏（weight=1，拨号 / ALsim / 短信 三等分）；通话记录每一行插进 `primary_action_view` |
+| ALsim 随「03:56」「昨天」的文本宽窄左右浮动，一行一个位置，看着不齐（用户原话：加了要对齐一点） | 用 `START_OF(call_time)` 贴着时间摆，时间宽度是内容决定的 | 改成按行右端预留宽度反算固定左边距（行右留白 + i 图标 + 时间 + 8dp + 58dp），实测四行 ALsim 全是 `[568..691]`，左边缘同一像素 |
+| 过一会儿再切到「通话记录」tab 就不注入（要重开拨号器才回来） | onResume 后只轮询 30 秒 60 次，之后彻底停 | 新增 `watchLayout()`，给 DecorView 挂 `OnGlobalLayoutListener`，每次布局（切 tab、滚动、点开联系人）都补一次，已注入的按 tag 跳过 |
+| 短信会话页的 ALsim 飘在输入框上方，和发送键不同排 | 旧逻辑要求锚点父容器是横向 LinearLayout 且权重相同，`send_btn_layout` 不满足，走 DecorView 绝对坐标兜底 | 新增 `injectSmsBtn()`：插进 `message_compose_view_container`，位置在 `send_pan_layout` 之前，高度取发送键实测高度（85px），宽 70dp |
+| 短信点 ALsim 报「没取到会话号码，请用原生发送」 | 取号只认 11 位手机号正则；ColorOS 会话标题区第二行写的是「10086」这种 5 位短号，且 `mConversation` 反射拿不到（会话在 Fragment 里） | `numberFromUi` 第二轮改成「整段去掉空格/横线后全是数字、长度 5–20」，时间（03:59）、日期（2026/12/30）、电量（88%）都不会误命中 |
+
+实测（平板 HA2245SK，2944×1840 / 2.125）：
+
+- 通话记录行：`primary_action_view` 4 行，ALsim 全部 `[568,462][690,539]` 一列；`call_time` 右边缘统一 782，`secondary_action_icon` 782–859，互不重叠。
+- 联系人详情：`layout_call [988..1584]` / ALsim `[1612..2208]` / `layout_sms [2236..2833]`，三者高度都是 119px（56dp），等宽。
+- 短信会话：附件 `[801..903]` / 输入框 `[903..2641]` / ALsim `[2650..2799]` / 发送键 `[2825..2910]`，同一排、同高 85px。
+
+待验收：短信端到端发送需要两端链路在线，当前平板在 `192.168.249.254` 网段、连不上手机 `10.85.9.109:7303`，日志里「第 12 次重连」，所以本轮只验到按钮与取号逻辑，没有真发出去。
