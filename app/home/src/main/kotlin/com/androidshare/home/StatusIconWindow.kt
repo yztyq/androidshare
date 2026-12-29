@@ -107,10 +107,16 @@ object StatusIconWindow {
         }
     }
 
-    /** 白胶囊 + 「AL-sim」+ 4 根越右越高的柱，点亮根数 = 信号格数。 */
+    /**
+     * 「AL-sim」+ 4 根越右越高的柱，点亮根数 = 信号格数。
+     *
+     * 底色是半透明白胶囊、字与柱是深色：这一屏状态栏可能是紫底（App 内）、
+     * 也可能是白底（桌面/设置），纯白字一进白底就没了、纯黑字一进紫底又糊；
+     * 白胶囊 + 深色内容两头都立得住，也正好是用户给的样图那种窄条。
+     */
     private class Badge(c: Context) : View(c) {
         private val d = c.resources.displayMetrics.density
-        private val bg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xE6FFFFFF.toInt() }
+        private val bg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xEBFFFFFF.toInt() }
         private val fg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = 0xFF1B1B1B.toInt()
             textSize = 10.5f * d

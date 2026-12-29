@@ -53,6 +53,21 @@ class PhoneTelephony private constructor(
 
     private var running = false
 
+    /**
+     * 每 20 秒补推一次信号。
+     *
+     * 只靠"信号变化回调 + 新连接 pushAll"不够稳：平板重连时手机侧的 pushAll 往往
+     * 早于会话真正可用，帧被丢掉，平板的状态栏那格 AL-sim 就一直空着（实测好几次）。
+     * 有了这个心跳，平板最迟 20 秒内一定能拿到格数。
+     */
+    private val signalTicker = object : Runnable {
+        override fun run() {
+            if (!running) return
+            runCatching { pushSignal() }
+            main.postDelayed(this, 20_000)
+        }
+    }
+
     // ------------------------------------------------------------ 生命周期
 
     fun start() {
@@ -66,6 +81,8 @@ class PhoneTelephony private constructor(
         // 通话监听在进程内只注册这一次，之后一直挂着（见 stop 里的说明）。
         if (modern == null && legacy == null) watchCallState()
         watchSms()
+        main.removeCallbacks(signalTicker)
+        main.postDelayed(signalTicker, 3_000)
         log("通信共享已启动")
     }
 
@@ -91,6 +108,7 @@ class PhoneTelephony private constructor(
 
         smsObserver?.let { runCatching { ctx.contentResolver.unregisterContentObserver(it) } }
         smsObserver = null
+        main.removeCallbacks(signalTicker)
 
         log("通信共享已停止")
     }

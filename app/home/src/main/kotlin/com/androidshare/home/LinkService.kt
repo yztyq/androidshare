@@ -24,6 +24,7 @@ import com.androidshare.home.telecom.CallBus
 import com.androidshare.home.telecom.RemoteDialer
 import com.androidshare.net.NetTunnel
 import com.androidshare.share.AppState
+import com.androidshare.share.ShareMsg
 import com.androidshare.transport.CshrFrame
 import com.androidshare.transport.CshrLink
 
@@ -328,6 +329,20 @@ class LinkService : Service() {
                 AppState.attachLink()
             }
             updateNotification("通道已就绪 · 通话 / 短信 / 网络共享可用")
+            // 主动拉一次同步：手机侧收到 OP_SYNC 会把 SIM / 信号 / 通话状态整包重推。
+            // 只靠手机那边"新连接时 pushAll"不够 —— 链路是平板自己重连的，
+            // 手机端有时没把它当"新平板接入"，状态栏那格 AL-sim 就一直空着。
+            Thread {
+                // 认证刚过那一刻发送口可能还没挂上，隔 1.5 秒重试几次，把 SIM/信号拉回来
+                repeat(3) { i ->
+                    if (i > 0) runCatching { Thread.sleep(1500) }
+                    val ok = runCatching {
+                        CallBus.sender?.invoke(CshrFrame.RIL_REQ, ShareMsg.encodeSync(ShareMsg.Sync(0)))
+                    }.getOrNull() ?: false
+                    FileLog.i(TAG, "拉取状态 SYNC 第 ${i + 1} 次 → $ok")
+                    if (ok) return@Thread
+                }
+            }.start()
         }
 
         override fun onDisconnected(reason: String) {
