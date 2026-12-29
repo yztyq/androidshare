@@ -227,10 +227,30 @@ public class MainHook implements IXposedHookLoadPackage {
 
         int[] loc = new int[2];
         anchor.getLocationInWindow(loc);
+
+        if (dialer) {
+            // 拨号盘：直接插进「通话」键所在的那一排（横向 LinearLayout），放在绿键左边。
+            // 之前是往 DecorView 里按窗口绝对坐标摆，布局一稳就被挤到下一行去、还压住
+            // 底部"通话/联系人"标签（用户 03:05 截图报的问题），所以改成真进同一排。
+            ViewGroup par = anchor.getParent() instanceof ViewGroup
+                    ? (ViewGroup) anchor.getParent() : null;
+            if (par instanceof LinearLayout
+                    && ((LinearLayout) par).getOrientation() == LinearLayout.HORIZONTAL) {
+                LinearLayout.LayoutParams t =
+                        new LinearLayout.LayoutParams(w, ViewGroup.LayoutParams.MATCH_PARENT);
+                t.setMarginStart(dp(a, 8));
+                t.setMarginEnd(dp(a, 8));
+                par.addView(btn, Math.max(0, par.indexOfChild(anchor)), t);
+                XposedBridge.log("[nativedial] 注入 " + tag + " 到绿键左侧同一排，父=" + par.getClass().getSimpleName());
+                return true;
+            }
+        }
+
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(w, hgt);
         lp.gravity = Gravity.TOP | Gravity.LEFT;
         if (dialer) {
-            // 拨号盘：放在「通话」键左边，同一行
+            // 兜底：父容器不是横向排（有的 ROM 用 ConstraintLayout/FrameLayout 叠），
+            // 退回按窗口坐标贴绿键左侧
             lp.leftMargin = Math.max(0, loc[0] - w - dp(a, 10));
             lp.topMargin = loc[1] + (anchor.getHeight() - hgt) / 2;
         } else {
@@ -244,11 +264,23 @@ public class MainHook implements IXposedHookLoadPackage {
         return true;
     }
 
+    /**
+     * 递归找已经注入过的按钮。
+     *
+     * 拨号那个按钮现在是插进"绿键那一排"里的，不再是 DecorView 的直接子 View；
+     * 只查一层会认不出来，屏幕上就会叠出第二个、第三个 ALsim。
+     */
     private View findByTag(ViewGroup root, String tag) {
         for (int i = 0; i < root.getChildCount(); i++) {
             View c = root.getChildAt(i);
             if (tag.equals(c.getTag())) {
                 return c;
+            }
+            if (c instanceof ViewGroup) {
+                View got = findByTag((ViewGroup) c, tag);
+                if (got != null) {
+                    return got;
+                }
             }
         }
         return null;

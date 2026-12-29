@@ -603,3 +603,20 @@ F6-B1 平板下行通话没声音、F8 网络共享 root、F3 投屏中途重连
   1. 平板 `onAuthenticated` 里主动发 `OP_SYNC`（`CshrFrame.RIL_REQ` + `ShareMsg.encodeSync`），隔 1.5 秒重试 3 次，日志 `拉取状态 SYNC 第 N 次 → true/false`；手机侧 `OP_SYNC` 分支本来就会把 SIM/信号/通话状态整包回推。
   2. 手机 `PhoneTelephony` 加 20 秒 `signalTicker`：`start()` 后 3 秒起，每 20 秒 `pushSignal()`；`stop()` 里 `removeCallbacks`。这样最迟 20 秒一定能拿到格数，不怕一次性推送丢帧。
 - 实测：03:00 之后 `as.log` 每 20 秒一条 `ALsim 信号 level=4 -61dBm`，状态栏胶囊稳定亮 4 格。
+
+---
+
+# 2026-12-30 03:10 补记：拨号盘 ALsim 键挪进「绿键那一排」
+
+## 1. Bug
+- 现象：拨号盘上 ALsim 键飘到绿键**右下方**，压住底部"通话 / 联系人"标签（用户 03:05 截图）。
+- 原因：按钮是 `addView` 到 `DecorView`（FrameLayout），用 `anchor.getLocationInWindow()` 算的绝对坐标摆的；拨号盘布局一稳（窗口 inset 变化、键盘区高度重算），绝对坐标就对不上，Flutter/Compose 那层的行高变化直接把它挤到下一屏位置。
+
+## 2. 修复
+- `injectOnce()` 的拨号分支改成：先看锚点 `dial_btn_panel` 的父容器，如果是**横向 LinearLayout**，就用 `LinearLayout.LayoutParams(w, MATCH_PARENT)` + 8dp 左右外边距，`indexOfChild(anchor)` 插到绿键**前面**，和绿键同一排、同高。
+- 父容器不是横向排（有的 ROM 用 FrameLayout/ConstraintLayout 叠）时才退回原来的绝对坐标兜底。
+- 顺带把 `findByTag()` 改成**递归**查找：按钮已经不在 DecorView 直接子级里，只查一层会认不出，反复注入就会叠出好几个 ALsim。
+
+## 3. 实测
+- 03:08 截图：底部一排 = 「六点」菜单 · **ALsim**（主色块）· 绿键 · 退格，ALsim 紧贴绿键左侧、与绿键等高，不再压标签。
+- 状态栏右上角 AL-sim 胶囊同时正常（4 格）。
