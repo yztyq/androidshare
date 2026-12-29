@@ -798,6 +798,68 @@ class FileManagerPanel(val ctx: Context, private val host: Host) {
     // ------------------------------------------------------------ 传输
 
     /**
+     * 一次搬运的进度。
+     *
+     * [total] 是搬之前算出来的总字节：单文件直接取 size；本地目录本地遍历求和（很快）；
+     * 手机上的目录要递归 list 一趟，给了 3 秒的预算，超时或算不出来就置 0 —— 那种情况下
+     * 界面只显示"已传多少"，不显示百分比。宁可没有百分比，也不要卡在 0% 或先虚高到 100%。
+     */
+    private class Tx(val label: String, val total: Long) {
+        var done = 0L
+        var lastPercent = -1
+        var lastAt = 0L
+    }
+
+    /**
+     * 刷新进度到状态栏。
+     *
+     * 只按"整数百分比变化"刷新，且同一百分比 100ms 内不重复写 —— 64KB 一块的推送每秒能
+     * 回几百次回调，不节流会把主线程刷爆。
+     */
+    private fun txTick(tx: Tx, done: Long) {
+        val total = tx.total
+        synchronized(tx) {
+            tx.done = done
+            val percent = if (total > 0) ((done.coerceAtMost(total) * 100) / total).toInt() else -1
+            val now = System.currentTimeMillis()
+            if (percent >= 0) {
+                if (percent == tx.lastPercent) return
+            } else if (now - tx.lastAt < 400) return
+            if (percent < 100 && now - tx.lastAt < 100) return
+            tx.lastPercent = percent
+            tx.lastAt = now
+            val text = if (percent >= 0) {
+                "${tx.label} $percent%（${sizeText(done.coerceAtMost(total))} / ${sizeText(total)}）"
+            } else {
+                "${tx.label} ${sizeText(done)}"
+            }
+            post { if (busy) status.text = text }
+        }
+    }
+
+    /** 本地目录整棵的字节数。 */
+    private fun localBytes(f: File): Long {
+        if (!f.isDirectory) return f.length()
+        var sum = 0L
+        f.listFiles()?.forEach { sum += localBytes(it) }
+        return sum
+    }
+
+    /**
+     * 手机上某个目录整棵的字节数。每层一次 list 往返，所以带 [deadline]：
+     * 目录特别深/条目特别多时直接放弃预估（返回 0），别让"开始复制"先卡十几秒。
+     */
+    private fun remoteBytes(path: String, deadline: Long, depth: Int = 0): Long {
+        if (depth > 10 || System.currentTimeMillis() > deadline) return 0
+        val listed = runCatching { FileClient.list(path, 3000) }.getOrNull() ?: return 0
+        var sum = 0L
+        listed.second.forEach { e ->
+            sum += if (e.dir) remoteBytes(join(listed.first, e.name), deadline, depth + 1) else e.size
+        }
+        return sum
+    }
+
+    /**
      * 把 [active] 里选中的东西搬到另一栏的当前目录。
      *
      * 四种组合：
@@ -827,42 +889,70 @@ class FileManagerPanel(val ctx: Context, private val host: Host) {
         }
         FileLog.i(TAG, "搬运 ${if (move) "移动" else "复制"} 源=${src.path} remote=${src.remote} → 目标栏=${if (to === left) "平板" else "手机"} dir=$destDir")
         busy = true
-        showStatus(from, if (move) "正在移动 ${src.name}…" else "正在复制 ${src.name}…")
+
+        // 先算总字节：进度条（这里其实是状态栏里的百分比）要靠它才有意义
+        val total = when {
+            src.remote && src.dir -> remoteBytes(src.path, System.currentTimeMillis() + 3000)
+            src.remote -> src.size
+            src.dir -> localBytes(File(src.path))
+            else -> src.size
+        }
+        val label = if (move) "正在移动 ${src.name}" else "正在复制 ${src.name}"
+        val tx = Tx(label, total)
+        txTick(tx, 0L)
 
         Thread {
-            val ok = runCatching { doTransfer(src, to, destDir, move) }.getOrElse {
+            val ok = runCatching { doTransfer(src, to, destDir, move, tx) }.getOrElse {
                 FileLog.w(TAG, "传输失败", it)
                 false
             }
             post {
                 busy = false
-                toast(if (ok) "完成：${src.name}" else "失败：${src.name}")
                 from.selected = null
                 from.dir?.let { open(from, it) }
                 open(to, destDir)
+                FileLog.i(TAG, "搬运${if (ok) "完成" else "失败"} ${src.name} 已传=${tx.done} 总=${tx.total}")
+                if (ok) {
+                    // 完成后状态栏写"已完成"，3 秒后回到常规的左右路径显示
+                    showStatus(from, "已完成：${src.name}")
+                    status.postDelayed({ if (!busy) showStatus(null) }, 3000)
+                } else {
+                    showStatus(from, "失败：${src.name}")
+                }
+                toast(if (ok) "已完成：${src.name}" else "失败：${src.name}")
             }
         }.start()
     }
 
-    private fun doTransfer(src: Item, to: Pane, destDir: String, move: Boolean): Boolean {
+    private fun doTransfer(src: Item, to: Pane, destDir: String, move: Boolean, tx: Tx): Boolean {
         val destName = uniqueName(to, destDir, src.name)
         val destPath = join(destDir, destName)
         return when {
             !src.remote && !to.remote -> {
                 val s = File(src.path)
                 val d = File(destPath)
-                val copied = if (s.isDirectory) copyTree(s, d) else copyFile(s, d)
+                val copied = if (s.isDirectory) copyTree(s, d, tx) else copyFile(s, d, tx)
                 if (copied && move) deleteTree(s) else copied
             }
 
             !src.remote && to.remote -> {
-                val ok = if (src.dir) pushTree(File(src.path), destPath) else FileClient.push(File(src.path), destPath)
+                val ok = if (src.dir) {
+                    pushTree(File(src.path), destPath, tx)
+                } else {
+                    val f = File(src.path)
+                    val base = tx.done
+                    FileClient.push(f, destPath) { d, _ -> txTick(tx, base + d) }
+                }
                 if (ok && move) deleteTree(File(src.path)) else ok
             }
 
             src.remote && !to.remote -> {
-                val ok = if (src.dir) pullTree(src.path, File(destPath))
-                else FileClient.fetch(src.path, File(destPath), src.size)
+                val ok = if (src.dir) {
+                    pullTree(src.path, File(destPath), tx)
+                } else {
+                    val base = tx.done
+                    FileClient.fetch(src.path, File(destPath), src.size) { d, _ -> txTick(tx, base + d) }
+                }
                 if (ok && move) FileClient.delete(src.path) else ok
             }
 
@@ -879,24 +969,36 @@ class FileManagerPanel(val ctx: Context, private val host: Host) {
     }
 
     /** 本地目录整棵推到手机。失败就停，不留下半棵树的假象由上层报错。 */
-    private fun pushTree(local: File, remotePath: String): Boolean {
+    private fun pushTree(local: File, remotePath: String, tx: Tx): Boolean {
         if (!FileClient.mkdir(remotePath)) return false
         local.listFiles()?.forEach { child ->
             val rp = join(remotePath, child.name)
-            val ok = if (child.isDirectory) pushTree(child, rp) else FileClient.push(child, rp)
+            val ok = if (child.isDirectory) {
+                pushTree(child, rp, tx)
+            } else {
+                val base = tx.done
+                val size = child.length()
+                val pushed = FileClient.push(child, rp) { d, _ -> txTick(tx, base + d) }
+                if (pushed) txTick(tx, base + size)
+                pushed
+            }
             if (!ok) return false
         }
         return true
     }
 
     /** 手机上的目录整棵拉到本地。 */
-    private fun pullTree(remotePath: String, local: File): Boolean {
+    private fun pullTree(remotePath: String, local: File, tx: Tx): Boolean {
         val listed = FileClient.list(remotePath) ?: return false
         if (!local.exists() && !local.mkdirs()) return false
         listed.second.forEach { e ->
             val lp = File(local, e.name)
-            val ok = if (e.dir) pullTree(join(listed.first, e.name), lp)
-            else FileClient.fetch(join(listed.first, e.name), lp, e.size)
+            val ok = if (e.dir) {
+                pullTree(join(listed.first, e.name), lp, tx)
+            } else {
+                val base = tx.done
+                FileClient.fetch(join(listed.first, e.name), lp, e.size) { d, _ -> txTick(tx, base + d) }
+            }
             if (!ok) return false
         }
         return true
@@ -1315,22 +1417,39 @@ class FileManagerPanel(val ctx: Context, private val host: Host) {
 
     // ------------------------------------------------------------ 本机文件工具
 
-    private fun copyFile(src: File, dest: File): Boolean = runCatching {
+    /** 本地复制的累计：只这一条串行路径在加，直接加到 tx.done 上就不会互相覆盖。 */
+    private fun txAdd(tx: Tx, n: Long) {
+        val v = synchronized(tx) {
+            tx.done += n
+            tx.done
+        }
+        txTick(tx, v)
+    }
+
+    private fun copyFile(src: File, dest: File, tx: Tx? = null): Boolean = runCatching {
         src.inputStream().use { input ->
-            dest.outputStream().use { output -> input.copyTo(output, 256 * 1024) }
+            dest.outputStream().use { output ->
+                val buf = ByteArray(256 * 1024)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    output.write(buf, 0, n)
+                    if (tx != null) txAdd(tx, n.toLong())
+                }
+            }
         }
         true
     }.getOrDefault(false)
 
-    private fun copyTree(src: File, dest: File): Boolean {
+    private fun copyTree(src: File, dest: File, tx: Tx? = null): Boolean {
         if (src.isDirectory) {
             if (!dest.exists() && !dest.mkdirs()) return false
             src.listFiles()?.forEach { child ->
-                if (!copyTree(child, File(dest, child.name))) return false
+                if (!copyTree(child, File(dest, child.name), tx)) return false
             }
             return true
         }
-        return copyFile(src, dest)
+        return copyFile(src, dest, tx)
     }
 
     private fun deleteTree(f: File): Boolean {
