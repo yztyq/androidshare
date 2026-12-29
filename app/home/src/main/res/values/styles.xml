@@ -47,6 +47,20 @@
         <item name="android:textViewStyle">@style/AsTextView</item>
     </style>
 
+    <!--
+      文件互传的入口壳：只负责申请权限、把悬浮窗服务拉起来，自己马上退场。
+      用户看到的必须是那个浮窗，不能是"闪一下的白底空页"，所以这里做成完全透明、
+      没有动画、也没有压暗。
+    -->
+    <style name="Theme.AndroidShare.Invisible" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:backgroundDimEnabled">false</item>
+        <item name="android:windowAnimationStyle">@null</item>
+        <item name="android:forceDarkAllowed">false</item>
+    </style>
+
     <!-- 卡片之间的细分割线 -->
     <style name="Divider">
         <item name="android:layout_width">match_parent</item>

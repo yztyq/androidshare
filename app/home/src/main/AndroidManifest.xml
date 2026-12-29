@@ -106,7 +106,17 @@
             android:configChanges="orientation|screenSize|keyboardHidden"
             android:exported="false"
             android:label="@string/feat_file"
-            android:theme="@style/Theme.AndroidShare.Window" />
+            android:theme="@style/Theme.AndroidShare.Invisible" />
+
+        <!-- 文件互传的悬浮窗宿主：窗口挂在 WindowManager 上，桌面/其它 App 之上也能用 -->
+        <service
+            android:name=".home.file.FileManagerService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="file_transfer_floating_window" />
+        </service>
 
         <!-- 文件管理打开文件用：把选中的文件以 content:// 交给外部应用 -->
         <provider

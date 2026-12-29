@@ -1,12 +1,19 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  文件互传浮动窗的底色：白色圆角。
+  文件互传浮动窗的底：卡片白 + 一圈明显的描边。
 
-  窗口本身是透明的（主题里 windowBackground=@android:color/transparent），
-  圆角由这一层画，所以四个角外面能看到底下的界面。
+  原来这里是 `@color/bg`（#F2F3F5）——和主界面底色一模一样，窗口飘在首页上时
+  边界几乎看不出来，用户原话"颜色跟软件主界面太一样，区分不了"。
+
+  第一次改成 1.5dp 半透明主色（#5C1B72F2），真机放到白色/浅灰的 App 上（系统设置页）
+  仍然糊在一起 —— 半透明蓝描边压在白底上只差一点亮度，1.5dp 又太细。
+  现在定稿：2dp 不透明主色描边，任何浅底上都有一条清晰的蓝边。
 -->
 <shape xmlns:android="http://schemas.android.com/apk/res/android"
     android:shape="rectangle">
-    <solid android:color="@color/bg" />
+    <solid android:color="@color/card" />
     <corners android:radius="22dp" />
+    <stroke
+        android:width="2dp"
+        android:color="#FF2E6BE6" />
 </shape>

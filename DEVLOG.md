@@ -416,3 +416,50 @@
 
 **仍未解决**：F6-B1（平板下行通话声音）、F8（网络共享 root）、F3 中途重连竞态、F9-B2（受限目录写权限）。
 
+
+---
+
+# 2026-12-30 01:25 文件互传：Activity → Service + overlay，边框、最小化球、真机验收
+
+## 1. 为什么要搬
+- 原来 `FileManagerActivity` 一退到后台，窗口就跟着 Activity 一起消失。用户要的是和投屏一样：**在桌面、在别的 App 界面上都能看见并操作**。
+- 结论：只要窗口的生命周期挂在 Activity 上就做不到，必须换成 `Service` + `WindowManager.addView`（`TYPE_APPLICATION_OVERLAY`）。
+
+## 2. 怎么搬的（省 55000 字节重写的办法）
+- 把 `FileManagerActivity` 的类体整体搬成 `FileManagerPanel(ctx: Context, host: Host)`，业务代码基本零改动。
+- 在类里补一层 `Win` 薄包装，把原来满篇的 `window.attributes` / `window.setLayout` / `window.setGravity` / `window.addFlags` / `window.decorView` 映射到 `updateViewLayout` / `addView`。
+- 再补回 Activity 的便利方法：`resources`、`getString()`、`findViewById<T>()`、`post {}`（Handler 主线程）。
+- `dialog()` 改成匿名 `object : AlertDialog.Builder(ctx)`，重写 `show()` 给 `dlg.window` 设 `TYPE_APPLICATION_OVERLAY`——Service 里没有 Activity token，不设类型直接 `BadTokenException`。
+- 焦点策略：平时窗口 `FLAG_NOT_FOCUSABLE`（窗外能点桌面、能点别的 App），只有弹输入框时才临时 `focusable(true)`，`onDismiss` 再摘掉。
+
+## 3. 真机验收（本轮逐条截图确认）
+| 用户要求 | 结果 | 证据 |
+|---|---|---|
+| 窗口能浮在桌面之上 | 通过 | 回桌面后 `dumpsys` 里窗口 `isVisible=true`、`shown=true`，截图可见 |
+| 能浮在别的 App 之上 | 通过 | 计算器前台时窗口仍在最上层 |
+| 窗外可操作 | 通过 | 点窗外桌面「计算器」→ `topResumedActivity=com.coloros.calculator`，计算器被打开 |
+| 窗内可操作 | 通过 | 窗内点「内部存储」→ 手机端回列目录，右栏列出 `/storage/emulated/0` |
+| 最小化成和投屏一样小的球 | 通过 | 球窗口 `(2808,1534)(102x102)`，48dp，蓝底 + 两文件夹 + 双向箭头（`ic_fm_transfer`） |
+| 点球展开 | 通过 | `文件互传 从球展开 高度=1709`，窗口还原 |
+| 边框与主界面区分 | 通过 | 见下 |
+
+## 4. 边框：一次没修透，第二次才成
+- 第一版：`@color/bg`(#F2F3F5) 纯灰底 → 和主界面一个色，用户原话「颜色跟软件主界面太一样，区分不了」。
+- 第二版：卡片白 + **1.5dp 半透明主色** `#5C1B72F2` → 在紫色壁纸上还行，**压到白色/浅灰 App（系统设置页）上仍然糊成一片**。半透明蓝并不比白亮多少，1.5dp 又细。
+- 定稿：卡片白 + **2dp 不透明主色 `#FF2E6BE6`**。真机在壁纸、设置页、计算器三个底上都有一条清晰蓝边。
+- 经验：**非聚焦 overlay 窗口靠"底色差异"不够，必须有一条不透明的实色描边**，且 ≥2dp，否则在浅色前景 App 上等于没有。
+
+## 5. 踩坑与修法
+- `private inner class Win(rootView: View)` 里 `push()` / `decorView` 引用不到构造参数 → 改成 `private val rootView: View`。
+- 一堆 `getString(...)` 未解析 → 补 `private fun getString(id: Int): String = ctx.getString(id)`。
+- `rowView` 里 `val ctx = this`（Activity 时代 this 就是 Context，搬走后不是）→ `val ctx = this.ctx`，并全局 `getColor(` → `ctx.getColor(`（注意别替换成 `ctx.ctx.getColor`）。
+- **多行机械替换在 LF 文件上会静默失败**：PowerShell 里用 `` `r`n `` 拼的多行 `Replace` 对 LF 文件全部没命中（`onCreate` / `onNewIntent` / `onResume` 三处），改用 Edit 逐处补。文件改动优先 Edit / Write。
+- 装包必断链，重装后文件互传显示「未连接手机」，要等通道重新握手才有下端。
+
+## 6. 布局比例（本轮加日志才看清）
+- 疑虑：截图看两栏几乎等宽，怀疑 `0.34 : 1.70` 的 weight 没生效。
+- 加一行 `栏宽 手机/平板 w=… weight=… root=…` 实测：`平板 w=86 weight=0.34`、`手机 w=431 weight=1.7`、`root=714` —— **权重是生效的**，之前是截图缩略看着像等宽，加上右栏没内容（未连接）显得空。
+- 结论：以后判断 overlay 里的 `LinearLayout` 权重，只看日志里的实测宽度，别看缩略图。
+
+## 7. 仍未解决（同上一轮）
+F6-B1 平板下行通话没声音、F8 网络共享 root、F3 投屏中途重连竞态、F9-B2 受限目录写权限、热点口令还没随机化。
