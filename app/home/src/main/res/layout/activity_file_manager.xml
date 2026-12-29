@@ -158,6 +158,19 @@
                     android:scrollbars="none" />
             </LinearLayout>
 
+            <!--
+              中缝隔离线（左）：把"平板那一栏"和命令条隔开。
+              用户原话"在手机和平板中间放两条线，把上级、刷新、新建、复制放夹在中间，这样才好那边是那边"——
+              只有按钮列飘在两栏之间时，按钮到底作用于哪一栏全凭猜；夹两条竖线后，中间那条就是操作区，
+              线外左边是平板、线外右边是手机。
+            -->
+            <View
+                android:id="@+id/mid_div_left"
+                android:layout_width="1.5dp"
+                android:layout_height="match_parent"
+                android:layout_marginStart="5dp"
+                android:background="#FF2E6BE6" />
+
             <!-- 中缝操作条：上级/刷新/新建/重命名/复制/移动/删除，作用在"当前放大的那一栏" -->
             <LinearLayout
                 android:id="@+id/mid_ops"
@@ -167,6 +180,14 @@
                 android:layout_marginEnd="5dp"
                 android:gravity="center_vertical"
                 android:orientation="vertical" />
+
+            <!-- 中缝隔离线（右）：把命令条和"手机那一栏"隔开 -->
+            <View
+                android:id="@+id/mid_div_right"
+                android:layout_width="1.5dp"
+                android:layout_height="match_parent"
+                android:layout_marginEnd="5dp"
+                android:background="#FF2E6BE6" />
 
             <LinearLayout
                 android:id="@+id/right_pane"

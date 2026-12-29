@@ -304,6 +304,14 @@ class FileManagerPanel(val ctx: Context, private val host: Host) {
         showRemoteRoots()
         showStatus(null)
 
+        // 中缝两条隔离线：确认真的画出来了（宽 0 或不可见都说明布局没生效）
+        findViewById<View>(R.id.mid_div_left).post {
+            listOf(R.id.mid_div_left, R.id.mid_div_right).forEach { id ->
+                val v = findViewById<View>(id)
+                FileLog.i(TAG, "中缝线 ${if (id == R.id.mid_div_left) "左" else "右"} w=${v.width} h=${v.height} vis=${v.visibility}")
+            }
+        }
+
         if (!hasAllFiles()) promptPermission()
     }
 
