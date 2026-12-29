@@ -4,6 +4,7 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
+import com.androidshare.home.NotifHub
 import android.content.Intent
 import android.os.IBinder
 import android.util.Log
@@ -61,14 +62,14 @@ class SoftApHostService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startForeground(NOTIF_ID, buildNotification("正在开启热点"))
+        startForeground(NOTIF_ID, NotifHub.build(this, NotifHub.text(false, true)))
         val s = AppSettings(this)
         worker.execute {
             // 不是「开一次就完」：这台机器的软 AP 带 AutoShutdownEnabled=true，
             // 空转约 10 分钟就被系统关掉（实测走了一轮：热点自己没了、平板掉线）。
             // 所以这里是常驻看护——掉了重新顶上，每轮把 NAT 补齐（幂等）。
             while (!Thread.currentThread().isInterrupted) {
-                if (!ensureApUp(s)) notify("热点未能开启，稍后重试")
+                if (!ensureApUp(s)) notify(NotifHub.text(false, true))
                 // 每轮 ensureApUp 要问 `dumpsys tethering` 和 `cmd wifi`，全是找 system_server
                 // 要答案，频率太高就是往整机的负载上加码（这台平板内存本来就吃紧）。
                 // 通道已经连上时说明一切正常，把间隔拉开；还没连上才按 15 秒盯。
@@ -158,7 +159,7 @@ class SoftApHostService : Service() {
 
         val who = appliedMac.ifEmpty { "等待客户端接入" }
         FileLog.i(TAG, "热点就绪 ssid=${s.apSsidInUse} iface=$iface ip=$apIp 上游=$upstream 白名单=$who 对端=${AppState.peerIp.ifEmpty { "?" }}")
-        notify("热点已开 · ${s.apSsidInUse} · $apIp · $who")
+        notify(NotifHub.text(true, true))
         return true
     }
 
@@ -416,20 +417,7 @@ class SoftApHostService : Service() {
         nm.notify(NOTIF_ID, buildNotification(text))
     }
 
-    private fun buildNotification(text: String): Notification {
-        val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-        if (nm.getNotificationChannel(CHANNEL) == null) {
-            nm.createNotificationChannel(
-                NotificationChannel(CHANNEL, "软 AP 网络共享", NotificationManager.IMPORTANCE_LOW)
-            )
-        }
-        return Notification.Builder(this, CHANNEL)
-            .setContentTitle("安卓互联 · 网络共享")
-            .setContentText(text)
-            .setSmallIcon(android.R.drawable.stat_sys_download_done)
-            .setOngoing(true)
-            .build()
-    }
+    private fun buildNotification(text: String): Notification = NotifHub.build(this, text)
 
     override fun onDestroy() {
         // 先掐掉看护线程，再关热点：反过来的话看护线程会把刚关掉的热点又拉起来。
@@ -448,7 +436,7 @@ class SoftApHostService : Service() {
     companion object {
         private const val TAG = "AndroidShareSoftAp"
         private const val CHANNEL = "androidshare_softap"
-        private const val NOTIF_ID = 7305
+        private const val NOTIF_ID = NotifHub.ID
 
         /** 看护周期。自动认客户端也靠它：平板连上来后最多这么久就被信任放行。 */
         private const val WATCHDOG_MS = 15_000L

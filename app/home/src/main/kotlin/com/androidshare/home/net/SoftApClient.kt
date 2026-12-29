@@ -4,6 +4,7 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
+import com.androidshare.home.NotifHub
 import android.content.Context
 import android.content.Intent
 import android.net.wifi.WifiManager
@@ -53,7 +54,7 @@ class SoftApClient : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startForeground(NOTIF_ID, buildNotification("正在接入热点"))
+        startForeground(NOTIF_ID, NotifHub.build(this, NotifHub.text(false, false)))
         val s = AppSettings(this)
         suggest(s)
         worker.execute {
@@ -74,7 +75,7 @@ class SoftApClient : Service() {
                 // 每条 `cmd wifi status` 都要 system_server 应答，peak 时段就是给整机添堵。
                 // 已经接上了也还要看：系统随时可能把这个热点换掉，间隔放长到 30 秒即可。
                 val wait = if (ip != null) CONNECTED_MS else RETRY_MS
-                notify(if (ip != null) "已接入热点 · $ip" else "正在接入热点")
+                notify(NotifHub.text(ip != null, false))
                 if (!sleepQuietly(wait)) return@execute
             }
         }
@@ -217,20 +218,7 @@ class SoftApClient : Service() {
         nm.notify(NOTIF_ID, buildNotification(text))
     }
 
-    private fun buildNotification(text: String): Notification {
-        val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-        if (nm.getNotificationChannel(CHANNEL) == null) {
-            nm.createNotificationChannel(
-                NotificationChannel(CHANNEL, "软 AP 接入", NotificationManager.IMPORTANCE_LOW)
-            )
-        }
-        return Notification.Builder(this, CHANNEL)
-            .setContentTitle("安卓互联 · 网络共享")
-            .setContentText(text)
-            .setSmallIcon(android.R.drawable.stat_sys_upload_done)
-            .setOngoing(true)
-            .build()
-    }
+    private fun buildNotification(text: String): Notification = NotifHub.build(this, text)
 
     override fun onDestroy() {
         worker.shutdownNow()
@@ -242,7 +230,7 @@ class SoftApClient : Service() {
     companion object {
         private const val TAG = "AndroidShareSoftApCli"
         private const val CHANNEL = "androidshare_softap_client"
-        private const val NOTIF_ID = 7306
+        private const val NOTIF_ID = NotifHub.ID
 
         /** 没接上时的重试间隔。 */
         private const val RETRY_MS = 15_000L

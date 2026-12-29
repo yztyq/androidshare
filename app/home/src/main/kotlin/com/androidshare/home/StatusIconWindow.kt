@@ -1,6 +1,9 @@
 package com.androidshare.home
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.PixelFormat
@@ -28,14 +31,21 @@ import android.view.WindowManager
 object StatusIconWindow {
     private const val TAG = "AlsimStatus"
 
-    /** 徽标右边缘距屏幕右边的距离（dp）。平板上量的：蓝牙图标左边缘约 148dp。 */
+    /** 徽标右边缘距屏幕右边的距离（dp），只在 SystemUI 还没报过真坐标时兜底。 */
     private const val RIGHT_OFFSET_DP = 148f
     private const val WIDTH_DP = 64f
+
+    /** SystemUI 侧发的锚点广播：蓝牙（或右侧图标区最左一枚）图标的右偏移，px。 */
+    private const val ACTION_ANCHOR = "com.androidshare.action.ALSIM_ANCHOR"
 
     private var wm: WindowManager? = null
     private var badge: Badge? = null
     private var level = -1
     private var appCtx: Context? = null
+
+    /** 真锚点（px）。>0 表示 SystemUI 已经量到了，优先用它。 */
+    private var anchorPx = -1
+    private var receiverOn = false
 
     /** 信号回调来自链路线程（as-conn-r），WindowManager 只能在有 Looper 的线程碰。 */
     private val main = Handler(Looper.getMainLooper())
@@ -44,7 +54,48 @@ object StatusIconWindow {
     fun update(ctx: Context, lvl: Int) {
         level = lvl
         appCtx = ctx.applicationContext
+        appCtx?.let { ensureReceiver(it) }
         main.post { apply(lvl) }
+    }
+
+    /**
+     * 收 SystemUI 报来的锚点。以前 x 写死 148dp，蓝牙一开、网速图标一冒出来就压上去了；
+     * 现在每 0.7 秒跟一次真实坐标，图标怎么增减都贴着左边那个。
+     */
+    private fun ensureReceiver(c: Context) {
+        if (receiverOn) return
+        receiverOn = true
+        val rcv = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                val dx = intent?.getIntExtra("dx", -1) ?: -1
+                if (dx > 0) main.post { setAnchor(dx) }
+            }
+        }
+        runCatching {
+            val f = IntentFilter(ACTION_ANCHOR)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                c.registerReceiver(rcv, f, Context.RECEIVER_EXPORTED)
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                c.registerReceiver(rcv, f)
+            }
+            FileLog.i(TAG, "AL-sim 锚点广播已监听")
+        }.onFailure {
+            receiverOn = false
+            FileLog.w(TAG, "AL-sim 锚点广播注册失败：${it.message}")
+        }
+    }
+
+    private fun setAnchor(px: Int) {
+        if (px == anchorPx) return
+        anchorPx = px
+        val b = badge ?: return
+        val w = wm ?: return
+        val lp = b.layoutParams as? WindowManager.LayoutParams ?: return
+        if (lp.x == px) return
+        lp.x = px
+        runCatching { w.updateViewLayout(b, lp) }
+            .onFailure { FileLog.w(TAG, "AL-sim 挪位失败：${it.message}") }
     }
 
     private fun apply(lvl: Int) {
@@ -54,31 +105,37 @@ object StatusIconWindow {
             return
         }
         val d = c.resources.displayMetrics.density
-        val b = badge ?: Badge(c).also { v ->
-            val lp = WindowManager.LayoutParams(
-                (WIDTH_DP * d).toInt(),
-                statusBarHeight(c).coerceAtLeast((24 * d).toInt()),
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-                } else {
-                    @Suppress("DEPRECATION")
-                    WindowManager.LayoutParams.TYPE_PHONE
-                },
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-                PixelFormat.TRANSLUCENT,
-            ).apply {
-                gravity = Gravity.TOP or Gravity.END
-                x = (RIGHT_OFFSET_DP * d).toInt()
-                y = 0
+        var b = badge
+        if (b == null) {
+            b = Badge(c).also { v ->
+                val lp = WindowManager.LayoutParams(
+                    (WIDTH_DP * d).toInt(),
+                    statusBarHeight(c).coerceAtLeast((24 * d).toInt()),
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                    } else {
+                        @Suppress("DEPRECATION")
+                        WindowManager.LayoutParams.TYPE_PHONE
+                    },
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                        WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                    PixelFormat.TRANSLUCENT,
+                ).apply {
+                    gravity = Gravity.TOP or Gravity.END
+                    x = if (anchorPx > 0) anchorPx else (RIGHT_OFFSET_DP * d).toInt()
+                    y = 0
+                }
+                val w = c.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                runCatching { w.addView(v, lp); wm = w }
+                    .onFailure { FileLog.w(TAG, "AL-sim 状态栏窗口挂不上：${it.message}") }
+                // 关键：以前这里忘了把 badge 存回去，于是每次信号刷新都 addView 一枚新的，
+                // 状态栏上叠出「AL- AL- AL-sim」重影。只许有一枚。
+                badge = v
             }
-            val w = c.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-            runCatching { w.addView(v, lp); wm = w }
-                .onFailure { FileLog.w(TAG, "AL-sim 状态栏窗口挂不上：${it.message}") }
-            v
         }
+        b.visibility = View.VISIBLE
         b.setLevel(lvl)
     }
 
@@ -88,9 +145,9 @@ object StatusIconWindow {
     }
 
     private fun hideNow() {
-        badge?.let { v -> runCatching { wm?.removeView(v) } }
-        badge = null
-        wm = null
+        // 只隐藏、不 removeView：ColorOS 上 remove 偶尔失败（被吞掉），下一次 add 就
+        // 会多叠一枚，截图里出现「AL- AL- AL-sim」重影。窗口留着，信号回来直接复用。
+        badge?.visibility = View.GONE
     }
 
     /** 复用当前 level，比如 App 重启后信号还在（文件里有值）时补一次。 */

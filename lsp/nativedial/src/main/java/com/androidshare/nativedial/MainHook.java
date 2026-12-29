@@ -10,6 +10,7 @@ import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -27,6 +28,7 @@ import java.io.File;
 import java.io.FileReader;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.ArrayList;
 import java.util.List;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
@@ -65,6 +67,8 @@ public class MainHook implements IXposedHookLoadPackage {
             "com.androidshare.home.telecom.NativeDialReceiver";
     private static final String ACTION_DIAL = "com.androidshare.action.NATIVE_DIAL";
     private static final String ACTION_SMS = "com.androidshare.action.NATIVE_SMS";
+    /** SystemUI → App：右侧图标区最左那枚图标的右偏移（px），App 用它挪 AL-sim overlay。 */
+    private static final String ACTION_ALSIM_ANCHOR = "com.androidshare.action.ALSIM_ANCHOR";
 
     /** 总开关：存在即不注入任何东西，退回纯原生。 */
     private static final String OFF_FILE = "/data/local/tmp/as_native_off";
@@ -89,6 +93,9 @@ public class MainHook implements IXposedHookLoadPackage {
 
     /** 按钮主色，跟主 App 的 #FF2E6BE6 一致，一眼看得出是同一个东西。 */
     private static final int BRAND = 0xFF2E6BE6;
+
+    /** 状态栏锚点轮询只启一次（SystemUI 里 PhoneStatusBarView 会反复 attach）。 */
+    private static volatile boolean statusWatchStarted = false;
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lp) {
@@ -461,9 +468,9 @@ public class MainHook implements IXposedHookLoadPackage {
      * 全 try/catch，而且有 SYSUI_OFF_FILE 应急开关，注入失败也只能坏这一条，不动 SystemUI 主逻辑。
      */
     private void hookStatusBar(XC_LoadPackage.LoadPackageParam lp) {
-        // 默认不碰 SystemUI：没有 as_sysui_on 就整段跳过（连 hook 都不挂）。
-        if (!new File(SYSUI_ON_FILE).exists()) {
-            XposedBridge.log("[nativedial] 状态栏：未开 as_sysui_on，跳过（默认关闭）");
+        // 现在这段只读坐标 + 发广播，不碰布局，所以默认开；真出事就建 as_sysui_off。
+        if (new File(SYSUI_OFF_FILE).exists()) {
+            XposedBridge.log("[nativedial] 状态栏：as_sysui_off 存在，跳过");
             return;
         }
         String cn = "com.android.systemui.statusbar.phone.PhoneStatusBarView";
@@ -495,6 +502,43 @@ public class MainHook implements IXposedHookLoadPackage {
         } catch (Throwable t) {
             XposedBridge.log("[nativedial] 状态栏 hook 没挂上 " + t);
         }
+
+        // 兜底通道：PhoneStatusBarView 的 onAttachedToWindow 一轮 UI 只走一次，模块往往
+        // 比它晚挂上，等不到回调。图标自己的 onLayout 每次状态栏刷新都走，parent 就是
+        // statusIcons，用它拿锚点最稳；蓝牙开/关、网速图标出现都会顺带重排一次。
+        try {
+            Class<?> ic = null;
+            try {
+                ic = XposedHelpers.findClass(
+                        "com.android.systemui.statusbar.StatusBarIconView", lp.classLoader);
+            } catch (Throwable nf) {
+                XposedBridge.log("[nativedial] 类不在：" + nf);
+            }
+            if (ic == null) {
+                XposedBridge.log("[nativedial] 没找到 StatusBarIconView，只靠状态栏轮询");
+                return;
+            }
+            XposedHelpers.findAndHookMethod(ic, "onLayout",
+                    boolean.class, int.class, int.class, int.class, int.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam p) {
+                            if (new File(SYSUI_OFF_FILE).exists()) {
+                                return;
+                            }
+                            try {
+                                View v = (View) p.thisObject;
+                                if (v.getParent() instanceof ViewGroup) {
+                                    reportAnchor(v.getContext(), (ViewGroup) v.getParent());
+                                }
+                            } catch (Throwable ignore) {
+                            }
+                        }
+                    });
+            XposedBridge.log("[nativedial] 图标 onLayout hook 就绪");
+        } catch (Throwable t) {
+            XposedBridge.log("[nativedial] 图标 hook 没挂上 " + t);
+        }
     }
 
     /**
@@ -506,90 +550,171 @@ public class MainHook implements IXposedHookLoadPackage {
      * 尺寸只有 8sp 文字 + 4 根小柱，跟蓝牙图标一个量级；未连接（信号文件不存在）就 GONE。
      */
     private void attachStatus(final ViewGroup bar) {
-        if (findByTag(bar, TAG_STATUS) != null) {
+        if (statusWatchStarted) {
             return;
         }
         final Context ctx = bar.getContext();
-
-        // 先找到系统图标容器：里面的图标本身就是「蓝牙、网速、电池、AL-sim 自己」这一排
-        int id = ctx.getResources().getIdentifier("statusIcons", "id", PKG_SYSUI);
-        ViewGroup found = null;
-        if (id != 0) {
-            View hv = bar.findViewById(id);
-            if (hv instanceof ViewGroup) {
-                found = (ViewGroup) hv;
-            }
+        if (ctx == null) {
+            return;
         }
-        final ViewGroup host = found;
-        final int tint = statusIconColor(ctx, host);
-
-        final LinearLayout box = new LinearLayout(ctx);
-        box.setTag(TAG_STATUS);
-        box.setOrientation(LinearLayout.HORIZONTAL);
-        box.setGravity(Gravity.CENTER_VERTICAL);
-
-        final TextView label = new TextView(ctx);
-        label.setText("AL-sim");
-        label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 8);
-        label.setTextColor(tint);
-        label.setTypeface(Typeface.DEFAULT_BOLD);
-        label.setIncludeFontPadding(false);
-        box.addView(label, new LinearLayout.LayoutParams(-2, -2));
-
-        final View[] bars = new View[4];
-        int[] hs = {3, 5, 7, 9};
-        for (int i = 0; i < 4; i++) {
-            View v = new View(ctx);
-            LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(dp(ctx, 1), dp(ctx, hs[i]));
-            p.leftMargin = dp(ctx, 1);
-            p.bottomMargin = dp(ctx, 1);
-            p.gravity = Gravity.BOTTOM;
-            box.addView(v, p);
-            bars[i] = v;
-        }
-
-        // StatusIconContainer 自己会重排/隐藏子 View，往里塞东西会被它吃掉（实测注入成功但看不见），
-        // 所以挂在状态栏根布局上，按图标区左边界动态算 rightMargin —— 结果就是紧贴蓝牙图标左侧。
-        final FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(-2, -2);
-        lp.gravity = Gravity.RIGHT | Gravity.CENTER_VERTICAL;
-        lp.rightMargin = dp(ctx, 120);
-        bar.addView(box, lp);
-        XposedBridge.log("[nativedial] 状态栏 AL-sim 已注入 host="
-                + (host == null ? "root" : host.getClass().getSimpleName()) + " tint=#" + Integer.toHexString(tint));
-
+        statusWatchStarted = true;
+        // 只读位置、发广播，绝不往 SystemUI 布局里塞 View —— 02:30 那次 addView 把
+        // SystemUI 的 Compose measure 弄崩、LSPosed 直接进安全模式，这条路彻底封了。
+        // 真正的图标由 App 侧的 overlay 小窗画（StatusIconWindow），这里只负责告诉它
+        // "右侧图标区最左边那枚图标的屏幕 x 是多少"，overlay 就永远贴着蓝牙。
         final Handler h = new Handler(Looper.getMainLooper());
+        final int[] last = { -1 };
         h.postDelayed(new Runnable() {
             @Override
             public void run() {
-                if (!box.isAttachedToWindow()) {
+                if (!bar.isAttachedToWindow()) {
+                    h.postDelayed(this, 2000);
                     return;
                 }
-                int lv = readLevel();
-                // 没连上（信号文件不存在/无效）就整枚藏起来，跟蓝牙图标"无连接不显示"一个意思
-                box.setVisibility(lv < 0 ? View.GONE : View.VISIBLE);
-                // 颜色每次都跟当前系统图标取，深浅主题切换后不会剩下一个亮蓝的小方块
-                int c = statusIconColor(ctx, host);
-                label.setTextColor(c);
-                int lit = lv < 0 ? 0 : lv + 1;
-                for (int i = 0; i < 4; i++) {
-                    bars[i].setBackgroundColor(i < lit ? c : ((c & 0x00FFFFFF) | 0x55000000));
-                }
-                // 贴住右边图标区的左边界（蓝牙就在这里），图标增减/旋转后两秒内自动跟上
-                if (host != null && bar.getWidth() > 0) {
-                    int[] hl = new int[2];
-                    int[] bl = new int[2];
-                    host.getLocationInWindow(hl);
-                    bar.getLocationInWindow(bl);
-                    int right = (bl[0] + bar.getWidth()) - hl[0] + dp(ctx, 2);
-                    if (right > 0 && right != lp.rightMargin && right < bar.getWidth() / 2) {
-                        lp.rightMargin = right;
-                        box.setLayoutParams(lp);
+                try {
+                    int dx = anchorDx(ctx, bar);
+                    if (dx > 0 && Math.abs(dx - last[0]) > dp(ctx, 1)) {
+                        last[0] = dx;
+                        Intent it = new Intent(ACTION_ALSIM_ANCHOR);
+                        it.setPackage("com.androidshare");
+                        it.putExtra("dx", dx);
+                        ctx.sendBroadcast(it);
                     }
+                } catch (Throwable t) {
+                    XposedBridge.log("[nativedial] 取状态栏锚点失败 " + t);
                 }
-                h.postDelayed(this, 2000);
+                h.postDelayed(this, 700);
             }
-        }, 500);
+        }, 800);
+        XposedBridge.log("[nativedial] 状态栏锚点广播已启动");
     }
+
+    /**
+     * 算「右侧图标区最左那枚图标」离屏幕右边的距离（px）。
+     *
+     * 优先找蓝牙（用户要求贴在蓝牙前面，蓝牙开/关、图标增减都会变），找不到蓝牙就用
+     * 整个图标区最左边的那个 —— 也就是网速/信号那一枚，效果一样是紧贴图标排。
+     * 只在 statusIcons 容器里扫子 View 的坐标，不改布局、不 addView。
+     */
+    private static int anchorDx(Context ctx, ViewGroup bar) {
+        int screenW = ctx.getResources().getDisplayMetrics().widthPixels;
+        ViewGroup host = rightIconContainer(ctx, bar, screenW);
+        if (host == null) {
+            return -1;
+        }
+        return scanAnchor(ctx, host);
+    }
+
+    /** 在图标容器里量出「该贴哪儿」：蓝牙优先，其次整排最左那枚。 */
+    private static int scanAnchor(Context ctx, ViewGroup host) {
+        int screenW = ctx.getResources().getDisplayMetrics().widthPixels;
+        int bluetooth = -1;
+        int leftMost = -1;
+        int[] loc = new int[2];
+        for (int i = 0; i < host.getChildCount(); i++) {
+            View c = host.getChildAt(i);
+            if (c == null || c.getVisibility() != View.VISIBLE || c.getWidth() <= 0) {
+                continue;
+            }
+            c.getLocationOnScreen(loc);
+            int x1 = loc[0];
+            if (x1 <= 0 || x1 >= screenW) {
+                continue;
+            }
+            CharSequence d = c.getContentDescription();
+            String s = d == null ? "" : d.toString();
+            if (s.contains("蓝牙") || s.toLowerCase().contains("bluetooth")) {
+                if (bluetooth < 0 || x1 < bluetooth) {
+                    bluetooth = x1;
+                }
+            }
+            if (leftMost < 0 || x1 < leftMost) {
+                leftMost = x1;
+            }
+        }
+        int anchor = bluetooth > 0 ? bluetooth : leftMost;
+        if (anchor <= 0) {
+            return -1;
+        }
+        int dx = screenW - anchor + dp(ctx, 3);
+        // 半个屏幕以外说明拿到的是左侧容器（时钟/通知那一组），丢掉
+        return dx < screenW / 2 ? dx : -1;
+    }
+
+    /** 最后一次广播出去的锚点，避免每帧重复发。 */
+    private static volatile long lastAnchorAt = 0L;
+    private static volatile int lastAnchorPx = -1;
+
+    /** 从任意一个图标容器入口上报（节流 500ms、变化超 1dp 才发）。 */
+    private static void reportAnchor(Context ctx, ViewGroup host) {
+        if (ctx == null || host == null) {
+            return;
+        }
+        long now = SystemClock.uptimeMillis();
+        if (now - lastAnchorAt < 500) {
+            return;
+        }
+        lastAnchorAt = now;
+        int dx;
+        try {
+            dx = scanAnchor(ctx, host);
+        } catch (Throwable t) {
+            return;
+        }
+        if (dx <= 0 || Math.abs(dx - lastAnchorPx) <= dp(ctx, 1)) {
+            return;
+        }
+        lastAnchorPx = dx;
+        Intent it = new Intent(ACTION_ALSIM_ANCHOR);
+        it.setPackage("com.androidshare");
+        it.putExtra("dx", dx);
+        ctx.sendBroadcast(it);
+    }
+
+    /** 状态栏里可能不止一个 statusIcons（左/右两组），取最靠右那组。 */
+    private static ViewGroup rightIconContainer(Context ctx, ViewGroup bar, int screenW) {
+        int id = ctx.getResources().getIdentifier("statusIcons", "id", PKG_SYSUI);
+        if (id == 0) {
+            return null;
+        }
+        ArrayList<View> hits = new ArrayList<>();
+        collectById(bar, id, hits);
+        ViewGroup best = null;
+        int bestX = -1;
+        int[] loc = new int[2];
+        for (View v : hits) {
+            if (!(v instanceof ViewGroup) || v.getVisibility() != View.VISIBLE) {
+                continue;
+            }
+            v.getLocationOnScreen(loc);
+            if (loc[0] > bestX) {
+                bestX = loc[0];
+                best = (ViewGroup) v;
+            }
+        }
+        if (best != null) {
+            return best;
+        }
+        return bar;
+    }
+
+    private static void collectById(ViewGroup root, int id, ArrayList<View> out) {
+        for (int i = 0; i < root.getChildCount(); i++) {
+            View c = root.getChildAt(i);
+            if (c == null) {
+                continue;
+            }
+            if (c.getId() == id) {
+                out.add(c);
+            }
+            if (c instanceof ViewGroup) {
+                collectById((ViewGroup) c, id, out);
+            }
+        }
+    }
+
+    // attachStatusOld 已删除：那是 02:30 往 SystemUI 布局 addView 的方案，会让 Compose
+    // measure 崩、LSPosed 进安全模式。别再写回来，定位交给 App 侧 overlay + 锚点广播。
 
     /** 取系统状态栏图标的前景色（就是蓝牙图标那个颜色）；取不到就按深/浅主题给黑或白。 */
     private static int statusIconColor(Context ctx, ViewGroup host) {

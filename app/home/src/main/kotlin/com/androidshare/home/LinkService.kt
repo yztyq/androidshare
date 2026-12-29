@@ -77,7 +77,7 @@ class LinkService : Service() {
             FileLog.w(TAG, "本机是 PHONE 角色，客户端链路不该在这里起，退场")
             stopSelf()
         }
-        createChannel()
+        // 通知渠道由 NotifHub 统一建（全 App 一条「安卓互联」）
         // 平板这侧是"连出去"的一端，Wi-Fi 一进省电就会连续丢心跳，
         // 12 秒判死之后界面就"一会儿已连接、一会儿未连接"。持一把高性能锁压住省电。
         runCatching {
@@ -305,7 +305,7 @@ class LinkService : Service() {
         override fun onConnected() {
             // 这里只是 TCP 通了，还不算"通道通了"：HELLO 与 PSK 认证随后才到。
             FileLog.i(TAG, "TCP 已连上，等待会话认证")
-            updateNotification("已建立 TCP，正在认证…")
+            updateNotification(NotifHub.text(false, false))
         }
 
         override fun onPeerHello(name: String, caps: Int) {
@@ -328,7 +328,7 @@ class LinkService : Service() {
                 refHeld = true
                 AppState.attachLink()
             }
-            updateNotification("通道已就绪 · 通话 / 短信 / 网络共享可用")
+            updateNotification(NotifHub.text(true, false))
             // 主动拉一次同步：手机侧收到 OP_SYNC 会把 SIM / 信号 / 通话状态整包重推。
             // 只靠手机那边"新连接时 pushAll"不够 —— 链路是平板自己重连的，
             // 手机端有时没把它当"新平板接入"，状态栏那格 AL-sim 就一直空着。
@@ -352,7 +352,7 @@ class LinkService : Service() {
                 refHeld = false
                 AppState.detachLink()
             }
-            updateNotification("链路断开：$reason")
+            updateNotification(NotifHub.text(false, false))
             // 自己恢复：热点抖动、对端重启都会走到这里。用户没喊停就收掉旧链路、
             // 回到"等地址"状态自己重连，免得界面一直停在未连接等人来点。
             if (!userStopping) {
@@ -422,7 +422,7 @@ class LinkService : Service() {
                     )
                 }
             }.start()
-            updateNotification("ALsim 信号 ${bars(level)} · ${carrier}")
+            // 信号格只在状态栏胶囊上显示，通知里不再重复（用户要求去掉多余信息）
             // 状态栏那格「AL-sim」：overlay 小窗，蓝牙图标左边，格数跟着信号走
             StatusIconWindow.update(applicationContext, level)
         }
@@ -478,33 +478,11 @@ class LinkService : Service() {
 
     // ------------------------------------------------------------ 通知
 
-    private fun createChannel() {
-        val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-        // LOW 重要度的通知在 Android 15+ 上不进状态栏，图标就看不见；这里必须是 DEFAULT，
-        // 但通道本身设成无声无振动，所以仍然不会响、不会弹横幅。
-        val old = nm.getNotificationChannel(CHANNEL)
-        if (old != null && old.importance < NotificationManager.IMPORTANCE_DEFAULT) {
-            nm.deleteNotificationChannel(CHANNEL)
-        }
-        if (nm.getNotificationChannel(CHANNEL) == null) {
-            val ch = NotificationChannel(CHANNEL, "通信共享链路", NotificationManager.IMPORTANCE_DEFAULT)
-            ch.setSound(null, null)
-            ch.enableVibration(false)
-            ch.setShowBadge(false)
-            ch.lockscreenVisibility = Notification.VISIBILITY_SECRET
-            nm.createNotificationChannel(ch)
-        }
-    }
-
-    private fun buildNotification(text: String): Notification =
-        Notification.Builder(this, CHANNEL)
-            .setContentTitle("安卓互联 · 通信共享")
-            .setContentText(text)
-            .setSmallIcon(signalIcon())
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .setShowWhen(false)
-            .build()
+    /**
+     * 「安卓互联」全 App 只留一条通知（见 [NotifHub]）：渠道、id、标题都在那里，
+     * 这里只负责把当前状态的一句话塞进去。信号格已经挪到状态栏那枚胶囊上，不再重复。
+     */
+    private fun buildNotification(text: String): Notification = NotifHub.build(this, text)
 
     /**
      * 状态栏那格图标：4 根柱按当前信号点亮，颜色由系统统一染色 —— 所以看上去跟蓝牙、
@@ -538,7 +516,7 @@ class LinkService : Service() {
         // 换过一次 id：同 id 删了再建会被系统当作"恢复原通道"，重要度还是 LOW，
         // 状态栏就不显示图标，所以直接起一个新 id。
         private const val CHANNEL = "androidshare_link_v2"
-        private const val NOTIF_ID = 7303
+        private const val NOTIF_ID = NotifHub.ID
 
         const val ACTION_START = "com.androidshare.link.START"
         const val ACTION_STOP = "com.androidshare.link.STOP"

@@ -41,7 +41,7 @@ class LinkServerService : Service() {
         const val EXTRA_PORT = "port"
 
         private const val CH_ID = "as_server"
-        private const val NOTIF_ID = 7401
+        private const val NOTIF_ID = NotifHub.ID
 
         fun start(ctx: Context, port: Int = AppSettings.CHANNEL_PORT) {
             ctx.startService(
@@ -198,24 +198,8 @@ class LinkServerService : Service() {
     }
 
     private fun foreground() {
-        val nm = getSystemService(NotificationManager::class.java)
-        if (Build.VERSION.SDK_INT >= 26) {
-            nm.createNotificationChannel(
-                NotificationChannel(CH_ID, "安卓互联通道", NotificationManager.IMPORTANCE_LOW)
-            )
-        }
-        val n: Notification = if (Build.VERSION.SDK_INT >= 26) {
-            Notification.Builder(this, CH_ID)
-        } else {
-            @Suppress("DEPRECATION")
-            Notification.Builder(this)
-        }
-            .setContentTitle("安卓互联")
-            .setContentText("等待平板连接")
-            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
-            .setOngoing(true)
-            .build()
-        startForeground(NOTIF_ID, n)
+        // 通知栏只有一条「安卓互联」，内容由 NotifHub 统一（不带设备名 / IP / 信号细节）
+        startForeground(NOTIF_ID, NotifHub.build(this, NotifHub.text(false, true)))
     }
 
     override fun onDestroy() {

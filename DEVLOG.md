@@ -620,3 +620,34 @@ F6-B1 平板下行通话没声音、F8 网络共享 root、F3 投屏中途重连
 ## 3. 实测
 - 03:08 截图：底部一排 = 「六点」菜单 · **ALsim**（主色块）· 绿键 · 退格，ALsim 紧贴绿键左侧、与绿键等高，不再压标签。
 - 状态栏右上角 AL-sim 胶囊同时正常（4 格）。
+
+---
+
+## 2026-12-30 03:35 通知收敛（一条）+ 锁屏隐藏 + AL-sim 跟随蓝牙
+
+### 通知：安卓互联只留一条
+- 功能现状（改前）：通信共享、网络共享、热点、链路各发一条通知（7303 / 7401 / 7305 / 7306），正文塞「ALsim 信号 ▁▂▃」「已接入热点 10.94.52.55」「SSID」这些。
+- 实现（改后）：新增 `NotifHub`：固定 id **7300**、channel `androidshare_status`、标题恒为「安卓互联」，正文只有四句——手机连上「已连接 · 平板已接入」、平板连上「已连接 · 手机在线」、手机等「等待平板接入」、平板等「正在连接手机」。`LinkService`、`LinkServerService`、`net/SoftApClient`、`net/SoftApHostService` 全部改走它；AL-sim 信号不再进通知，只留在状态栏胶囊上。
+- 坑：同 id 的 channel 删掉重建，系统会当成「恢复原来的设置」，重要度改不动，必须换新 id。
+
+### 锁屏
+- `NotifHub` 的 channel 与每条通知都设 `lockscreenVisibility / visibility = SECRET`，锁屏上完全不出现（dumpsys 里 `vis=SECRET`）。
+
+### AL-sim 图标跟随蓝牙（不再是死坐标）
+- 旧问题：x 写死 `RIGHT_OFFSET_DP=148`，蓝牙一开、网速图标一冒出来就压上去，用户原话「太死板，不会跟着蓝牙的图标移动」。
+- 实现：**SystemUI 侧只读坐标，绝不 addView**。`MainHook` 起两条入口——`PhoneStatusBarView.onAttachedToWindow` 后每 0.7s 轮询，以及 `StatusBarIconView.onLayout`（图标增减时立刻触发）；扫右侧 `statusIcons` 容器，优先取蓝牙那枚（contentDescription 含「蓝牙/bluetooth」），找不到就取整排最左一枚，算出「离屏幕右边多少 px」，变化超过 1dp 才发广播 `com.androidshare.action.ALSIM_ANCHOR`（`setPackage` 指定包名）。
+- App 侧：`StatusIconWindow` 注册该广播，收到就 `updateViewLayout` 挪 overlay。实测蓝牙开→贴在蓝牙左侧，蓝牙关→自动补到定位图标左侧。
+
+### 本轮已修复 Bug
+
+| Bug 效果 | Bug 原因 | 修复部分 |
+| --- | --- | --- |
+| 状态栏出现「AL- AL- AL-sim」多重影，且越连越叠 | `apply()` 里写的是 `val b = badge ?: Badge(c).also{ addView }`，新建的 View 加进窗口后**从没写回 badge**，于是每次信号刷新都 addView 一枚新的 | `StatusIconWindow.apply()` 显式 `badge = v`；`hideNow()` 改成只 `visibility = GONE`、不再 `removeView`（ColorOS 上 remove 偶发失败，会再叠一枚） |
+| 图标死板，蓝牙出现时重叠 / 消失时空一块 | 位置是常量 148dp | SystemUI 锚点广播 + `updateViewLayout`，双向跟随 |
+| 通知栏「安卓互联」下面挂三四条，正文全是信号格/IP/SSID | 每个 Service 各建 channel、各发通知 | 统一 `NotifHub`，id 7300、一条、正文四句 |
+| 锁屏上也显示这些通知 | 没设可见性 | `VISIBILITY_SECRET`（channel + 通知都设） |
+| （历史）往状态栏布局 addView 把 SystemUI 崩进 LSPosed 安全模式 | 状态栏是 Compose 渲染，插入 View 会炸 measure | 已彻底删除 `attachStatusOld`（整个方法），只保留「读坐标 + 发广播」 |
+
+### 验收（2026-12-30 03:3x）
+- 平板与手机 `dumpsys notification` 均只剩 `id=7300`（另有一条 `id=0` 是系统的分组摘要，不是我们的），手机端 `vis=SECRET`。
+- 平板截图：蓝牙开 → AL-sim 紧贴蓝牙左侧；蓝牙关 → 紧贴定位图标左侧；全程只有一枚。
