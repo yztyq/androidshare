@@ -73,6 +73,26 @@ class AppSettings(ctx: Context) {
         get() = sp.getString(KEY_AP_SSID_IN_USE, "") ?: ""
         set(v) = sp.edit().putString(KEY_AP_SSID_IN_USE, v).apply()
 
+    /** 上次开起来的热点口令，和 [apSsidInUse] 配对使用，授权应答时一起发给对端。 */
+    var apPassInUse: String
+        get() = sp.getString(KEY_AP_PASS_IN_USE, "") ?: ""
+        set(v) = sp.edit().putString(KEY_AP_PASS_IN_USE, v).apply()
+
+    /**
+     * 对端（手机）在"同意建连"的 ACCEPT 包里直接报过来的热点凭据。
+     *
+     * 以前平板要自己按 pairKey + 时间场次去猜热点名和口令：两端的场次桶差一点点、
+     * 或者口令在服务重启时换了一版，猜出来的就是错的，只能三个候选轮流 connect-network
+     * 全部失败（真机就是这样连不上）。改成由手机直接报，一次就对。
+     */
+    var peerApSsid: String
+        get() = sp.getString(KEY_PEER_AP_SSID, "") ?: ""
+        set(v) = sp.edit().putString(KEY_PEER_AP_SSID, v.trim()).apply()
+
+    var peerApPass: String
+        get() = sp.getString(KEY_PEER_AP_PASS, "") ?: ""
+        set(v) = sp.edit().putString(KEY_PEER_AP_PASS, v.trim()).apply()
+
     /**
      * 谁当"手机端"（出 SIM、当网关、采集屏幕）：能读 SIM 的那台。
      *
@@ -117,6 +137,9 @@ class AppSettings(ctx: Context) {
         private const val KEY_CLIENT_MAC = "clientMac"
         private const val KEY_AP_PWD = "apPassphrase"
         private const val KEY_AP_SSID_IN_USE = "apSsidInUse"
+        private const val KEY_AP_PASS_IN_USE = "apPassInUse"
+        private const val KEY_PEER_AP_SSID = "peerApSsid"
+        private const val KEY_PEER_AP_PASS = "peerApPass"
         private const val KEY_WANT_CHANNEL = "wantChannel"
     }
 }

@@ -37,18 +37,50 @@ import java.util.concurrent.TimeUnit
  * 算出不同的码，用户一比就露馅——这比"发起方生成一个码发过去"强得多。
  */
 class ConsentRunner(
+    private val ctx: android.content.Context,
     private val ble: BlePair,
     private val store: PairStore,
 ) {
 
     enum class Outcome { ACCEPTED, REJECTED, STALE_KEY, NO_PEER, TIMEOUT }
 
-    data class Ask(
+    /**
+     * 一次等待人点头的请求。
+     *
+     * 有寿命：发起方的等待窗口只有 20 秒，过了这一刻再点"同意"，
+     * 那边的通道早收掉了，点了也只会静默失败（真机现象：弹窗一直挂在屏幕上，
+     * 人点了半天"没反应"，还以为界面卡了）。所以到点必须把框收掉、把点击作废。
+     */
+    class Ask(
         val peerId: String,
         val peerName: String,
         val code: String,
-        val respond: (Boolean) -> Unit,
-    )
+        private val inner: (Boolean) -> Unit,
+    ) {
+        @Volatile private var expired = false
+        @Volatile private var answeredFlag = false
+
+        /** 寿命到了：UI 层拿它收掉弹窗。 */
+        var onExpire: (() -> Unit)? = null
+
+        /** 是否已经点过（同意/拒绝）——重复点直接忽略，别把同一条链路写两遍。 */
+        val answered: Boolean get() = answeredFlag
+
+        fun respond(allow: Boolean) {
+            if (expired || answeredFlag) {
+                FileLog.w(TAG, "这次请求已${if (expired) "过期" else "答复过"}，忽略点击")
+                return
+            }
+            answeredFlag = true
+            inner(allow)
+        }
+
+        internal fun expire() {
+            if (answeredFlag || expired) return
+            expired = true
+            onExpire?.invoke()
+        }
+    }
 
     private val main = Handler(Looper.getMainLooper())
 
@@ -66,8 +98,21 @@ class ConsentRunner(
      */
     @Volatile private var requestSince = 0L
 
-    /** 最近一次 ACCEPT 包里带过来的对端热点地址（见 [ConsentWire.accept]）。 */
+    /** 最近一次 ACCEPT / PKT_PUSH 包里带过来的对端热点地址。 */
     @Volatile private var lastAcceptedIp = ""
+
+    /** 对端报过来的热点名与口令（手机开热点、平板照着连）。 */
+    @Volatile private var lastApSsid = ""
+    @Volatile private var lastApPass = ""
+
+    /** 被动方收到手机推过来的热点凭据时回调（A=平板 的那条路径）。 */
+    var onPeerAp: ((String, String, String) -> Unit)? = null
+
+    /** 对端要断开：热点在本机（手机）时就把热点关掉，本机是平板时只做本地收尾。 */
+    var onPeerBye: (() -> Unit)? = null
+
+    val peerAp: Triple<String, String, String>?
+        get() = lastApSsid.takeIf { it.isNotBlank() }?.let { Triple(it, lastApPass, lastAcceptedIp) }
 
     val isServing: Boolean get() = serving
     val isRequesting: Boolean get() = requesting
@@ -116,6 +161,18 @@ class ConsentRunner(
                             continue
                         }
                         FileLog.i(TAG, "应答通道收到包 type=${p.first} ${p.second.size}B")
+                        // 「我要断开」：不自作主张断谁，只把决定交给上层——
+                        // 手机收到就关热点，平板收到只做本地收尾（它本来也不开热点）。
+                        if (p.first == ConsentWire.PKT_BYE) {
+                            FileLog.i(TAG, "对端请求断开（BYE），交给上层收尾")
+                            main.post { onPeerBye?.invoke() }
+                            try {
+                                link.close()
+                            } catch (_: Exception) {
+                            }
+                            serveOnce(onAsk)
+                            return@Thread
+                        }
                         if (p.first != ConsentWire.PKT_REQ) continue
                         val req = ConsentWire.parseReq(p.second)
                         if (req == null) {
@@ -153,25 +210,74 @@ class ConsentRunner(
                         val code = ConsentCrypto.code(d.pairKey, req.nonce)
                         val shown = req.peerName.ifBlank { d.peerName }
                         FileLog.i(TAG, "收到 ${d.peerName} 的建连请求，验证码 $code")
+                        // 已经连着就别再打扰人。真机上反复出现这一幕：链路好好的，
+                        // 对端又发一次 REQ（它那侧按钮还没切成「断开连接」），平板就弹个框；
+                        // 人一看框就去点「同意」，点完又把链路重建一遍——界面闪、看着像卡了。
+                        // 这时谁都没错，只是不该问：把当前凭据原样回过去，链路保持不动。
+                        if (com.androidshare.share.AppState.connected) {
+                            val s = AppSettings(ctx)
+                            val ip = lastAcceptedIp.ifBlank { s.host }
+                            FileLog.i(
+                                TAG,
+                                "已连接，直接回 ACCEPT（不再问人）：热点=${s.peerApSsid.ifBlank { "(空)" }}",
+                            )
+                            try {
+                                link.write(
+                                    PairWire.encode(
+                                        ConsentWire.PKT_ACCEPT,
+                                        ConsentWire.accept(req.nonce, s.peerApSsid, s.peerApPass, ip),
+                                    ),
+                                )
+                                Thread.sleep(400)
+                            } catch (_: Exception) {
+                            }
+                            try {
+                                link.close()
+                            } catch (_: Exception) {
+                            }
+                            serveOnce(onAsk)
+                            return@Thread
+                        }
                         FileLog.i(TAG, "收到「${d.peerName}」的建连请求，验证码 $code，等用户点头")
+                        // 先回一条回执：让人在这头慢慢看验证码，那头别 20 秒就判超时。
+                        // 发起方收到它就重置等待窗口（见 tryOne 里的读包循环）。
+                        try {
+                            link.write(
+                                PairWire.encode(ConsentWire.PKT_RCV, ConsentWire.echo(req.nonce)),
+                            )
+                            FileLog.i(TAG, "已回回执 RCV：请求已收到，等人确认")
+                        } catch (_: Exception) {
+                        }
                         handed = true
                         val answered = CountDownLatch(1)
-                        main.post {
-                            onAsk(
-                                Ask(d.peerId, shown, code) { allow ->
+                        val ask = Ask(d.peerId, shown, code) { allow ->
                                     Thread({
                                         try {
                                             val payload = if (allow) {
-                                                // 热点是点了同意之后才开始起的，此刻地址多半还没
-                                                // 就位。这里只等 1.5 秒：等不到就先回 ACCEPT（不带地址），
-                                                // 让对端立刻拿到"同意"这个结论去接热点，地址由它自己
-                                                // 用 GATT 读特征兜底（resolveIp，最长 12s 轮询）。
-                                                //
-                                                // 原来是死等 12 秒——对一个已经点了"同意"的用户来说，
-                                                // 这 12 秒就是"点了没反应"，是最伤体感的一段。
-                                                val ip = awaitApIp(1_500)
-                                                FileLog.i(TAG, "回 ACCEPT，附热点地址=${ip.ifBlank { "(空)" }}")
-                                                ConsentWire.accept(req.nonce, ip)
+                                                // 按新流程：谁被确认、谁是手机，谁就把热点开起来，
+                                                // 然后把 (热点名, 口令, 地址) 一起回给发起方。
+                                                //   A=手机：点"同意"即开热点 → 凭据随 ACCEPT 回去；
+                                                //   A=平板：热点由对端（手机）来开，这条 ACCEPT 先空着，
+                                                //           手机的凭据走 PKT_PUSH 补过来。
+                                                val ap = if (com.androidshare.home.Role.isPhone(ctx)) {
+                                                    try {
+                                                        com.androidshare.home.net.SoftApHostService
+                                                            .startAndWait(ctx, 8_000)
+                                                    } catch (t: Throwable) {
+                                                        FileLog.w(TAG, "起热点失败：${t.message}")
+                                                        null
+                                                    }
+                                                } else {
+                                                    null
+                                                }
+                                                if (ap != null) {
+                                                    FileLog.i(TAG, "回 ACCEPT，热点=${ap.first} 地址=${ap.third}")
+                                                    ConsentWire.accept(req.nonce, ap.first, ap.second, ap.third)
+                                                } else {
+                                                    val ip = awaitApIp(1_000)
+                                                    FileLog.i(TAG, "回 ACCEPT，热点凭据待推送，地址=${ip.ifBlank { "(空)" }}")
+                                                    ConsentWire.accept(req.nonce, "", "", ip)
+                                                }
                                             } else {
                                                 ConsentWire.echo(req.nonce)
                                             }
@@ -181,11 +287,41 @@ class ConsentRunner(
                                                     payload,
                                                 ),
                                             )
+                                            // A=平板 的那条路径：热点由对端（手机）开，凭据走 PKT_PUSH
+                                            // 补过来。这条链路刚写完应答还开着，就地等一会儿。
+                                            // 等不到也不影响什么——凭据本来就是"能连就更好"的加速信息。
+                                            if (allow && !com.androidshare.home.Role.isPhone(ctx)) {
+                                                val end = SystemClock.elapsedRealtime() + 12_000
+                                                while (SystemClock.elapsedRealtime() < end) {
+                                                    val left =
+                                                        (end - SystemClock.elapsedRealtime()).coerceAtLeast(500)
+                                                    val q = link.readPacket(left) ?: break
+                                                    if (q.first != ConsentWire.PKT_PUSH) continue
+                                                    val ap = ConsentWire.parsePushAp(q.second)
+                                                    if (ap != null && ap.first.isNotBlank()) {
+                                                        FileLog.i(
+                                                            TAG,
+                                                            "收到手机推来的热点：${ap.first} 地址=${ap.third}",
+                                                        )
+                                                        lastApSsid = ap.first
+                                                        lastApPass = ap.second
+                                                        lastAcceptedIp = ap.third
+                                                        main.post { onPeerAp?.invoke(ap.first, ap.second, ap.third) }
+                                                    }
+                                                    break
+                                                }
+                                            }
                                         } catch (_: Exception) {
                                         }
                                         // 这条通道一问一答就用完了：收掉再开一条继续待命，
-                                        // 不然下一次请求会写到已经断掉的链路上。400ms 的等
-                                        // 已经没必要——对端收到应答后自己会断开，重挂是幂等的。
+                                        // 不然下一次请求会写到已经断掉的链路上。
+                                        // 但写完不能立刻断：BLE 的写是异步落地的，链路一断
+                                        // 这一包就丢在半路，对端只能等到 20 秒超时（真机复现：
+                                        // 手机 12 秒后才回 ACCEPT，平板恰好在同一秒判 TIMEOUT）。
+                                        try {
+                                            Thread.sleep(400)
+                                        } catch (_: InterruptedException) {
+                                        }
                                         try {
                                             link.close()
                                         } catch (_: Exception) {
@@ -193,16 +329,18 @@ class ConsentRunner(
                                         serveOnce(onAsk)
                                     }, "as-consent-reply").apply { isDaemon = true; start() }
                                     answered.countDown()
-                                },
-                            )
                         }
+                        main.post { onAsk(ask) }
                         // 等用户点头，但必须设上限。原来这里直接 return@Thread（读线程退出、
                         // 不重挂待命）：只要弹框没人点（界在后台、用户没看见、被别的框盖住），
                         // 这条待命就永久停摆——之后对端再发 REQ 会写到这条死链路上，
                         // 手机日志只剩「路由 type=33 → 授权通道」，再没有「应答通道收到包」，
                         // 对端永远等不到应答（实测就是这样卡住的）。
-                        if (!answered.await(120, TimeUnit.SECONDS)) {
-                            FileLog.w(TAG, "等用户点头超时（120s），收掉通道重新挂起")
+                        if (!answered.await(CONFIRM_WAIT_MS, TimeUnit.MILLISECONDS)) {
+                            FileLog.w(TAG, "等用户点头超时（${CONFIRM_WAIT_MS / 1000}s），收掉通道重新挂起")
+                            // 弹窗也必须收掉：发起方那边的通道已经等着过期了，
+                            // 框还留在屏幕上就是个"点不动的僵尸框"（真机原样复现）。
+                            main.post { ask.expire() }
                             try {
                                 link.close()
                             } catch (_: Exception) {
@@ -261,6 +399,8 @@ class ConsentRunner(
         requesting = true
         requestSince = SystemClock.elapsedRealtime()
         lastAcceptedIp = ""
+        lastApSsid = ""
+        lastApPass = ""
         Thread({
             try {
                 val d = store.devices().firstOrNull { it.peerId == peerId }
@@ -271,7 +411,13 @@ class ConsentRunner(
                 }
                 // 3 秒足够把"就在旁边的对端"扫出来：BLE 低延迟模式下广播间隔 100ms 级，
                 // 对端在广播时第 1 秒就能进列表。原来固定 5 秒，纯等的那 2 秒就是白等。
-                val peers = scanBlocking(3000)
+                // 但只扫一轮太脆：对端广播被系统压制、或刚好在重启广播的那几百毫秒里，
+                // 一次 0 台就判失败，用户体感就是"配对说不定哪次不成"。所以空手再补一扫。
+                var peers = scanBlocking(3000)
+                if (peers.isEmpty()) {
+                    FileLog.w(TAG, "第一轮扫到 0 台，补扫一轮")
+                    peers = scanBlocking(3000)
+                }
                 FileLog.i(TAG, "建连请求：扫到 ${peers.size} 台，逐个问")
                 if (peers.isEmpty()) {
                     FileLog.w(TAG, "没扫到任何装了本 App 的设备")
@@ -295,6 +441,12 @@ class ConsentRunner(
                         } else {
                             FileLog.w(TAG, "对端没报热点地址，交给网关兜底")
                         }
+                        // 热点名/口令一并交给上层：平板要拿它一次连对热点
+                        if (lastApSsid.isNotBlank()) {
+                            val s = lastApSsid
+                            val pw = lastApPass
+                            main.post { onPeerAp?.invoke(s, pw, ip) }
+                        }
                         done(onDone, r)
                         return@Thread
                     }
@@ -313,6 +465,60 @@ class ConsentRunner(
                 requestSince = 0L
             }
         }, "as-consent-requester").apply { isDaemon = true; start() }
+    }
+
+    /**
+     * 通知对端「我要断开，请把热点关掉」。
+     *
+     * 平板没有关手机热点的能力，只能请；手机收到 BYE 就 stop-softap。
+     * 整个动作放后台、且**不等回执**：断开这件事本地立刻就做了，蓝牙只用来让
+     * 对面比“空闲 120 秒自动回收”早一点关热点。发不出去也不影响本地断开
+     * （蓝牙关着、对端 App 不在首页待命时都可能发不到）。
+     */
+    fun tellPeerStop(onDone: (Boolean) -> Unit = {}) {
+        Thread({
+            var ok = false
+            try {
+                var peers = scanBlocking(3000)
+                if (peers.isEmpty()) peers = scanBlocking(3000)
+                FileLog.i(TAG, "断开通知：扫到 ${peers.size} 台")
+                for (p in peers.sortedByDescending { it.rssi }.take(3)) {
+                    val latch = CountDownLatch(1)
+                    var wrote = false
+                    ble.openClientChannel(p.device, { link ->
+                        Thread({
+                            try {
+                                link.write(PairWire.encode(ConsentWire.PKT_BYE, ByteArray(0)))
+                                wrote = true
+                                FileLog.i(TAG, "已发 BYE（请关热点）→ ${p.name}@${p.device.address}")
+                                // 与 ACCEPT 同理：写完要留一点落地时间，立刻断会把包丢在半路。
+                                Thread.sleep(300)
+                            } catch (_: Exception) {
+                            } finally {
+                                try {
+                                    link.close()
+                                } catch (_: Exception) {
+                                }
+                                latch.countDown()
+                            }
+                        }, "as-consent-bye").apply { isDaemon = true; start() }
+                    }, { why ->
+                        FileLog.w(TAG, "断开通知连不上 ${p.device.address}：$why")
+                        latch.countDown()
+                    })
+                    latch.await(5, TimeUnit.SECONDS)
+                    if (wrote) {
+                        ok = true
+                        break
+                    }
+                }
+                if (!ok) FileLog.w(TAG, "BYE 没发出去，对端只能靠空闲回收关热点")
+            } catch (t: Throwable) {
+                FileLog.w(TAG, "断开通知出错：${t.message}")
+            }
+            val r = ok
+            main.post { onDone(r) }
+        }, "as-consent-bye-req").apply { isDaemon = true; start() }
     }
 
     /**
@@ -402,19 +608,66 @@ class ConsentRunner(
                 try {
                     link.write(PairWire.encode(ConsentWire.PKT_REQ, body))
                     FileLog.i(TAG, "已发 REQ ${body.size}B，等对端点头")
-                    // 60 秒是给人留的：对端要看验证码、要核对、还要决定。14 秒那种
-                    // 只够机器握手，用户刚读完码链路就已经断了，点同意也发不回来。
-                    val p = link.readPacket(60_000)
+                    // 20 秒是给人留的：对端要看验证码、要核对、还要决定，但这个窗口
+                    // 不能无限长——过期就终止，重来一次比"界面挂了半小时"清楚得多。
+                    // 两段等待：
+                    //  1) 先给 20 秒，等的是"请求到没到 + 对端有没有弹框"。对端一收到就先回 RCV，
+                    //     这一步在 BLE 上一两秒就完成；
+                    //  2) 拿到 RCV 说明人在看了，把窗口放长到给人确认的长度。
+                    // 只有 RCV 会延长窗口；一直收不到就是真失联，20 秒照旧终止。
+                    var deadline = android.os.SystemClock.elapsedRealtime() + 20_000
+                    var p: Pair<Int, ByteArray>? = null
+                    while (true) {
+                        val left = deadline - android.os.SystemClock.elapsedRealtime()
+                        if (left <= 0) break
+                        val q = link.readPacket(left) ?: break
+                        if (q.first == ConsentWire.PKT_RCV) {
+                            FileLog.i(TAG, "对端已收到请求（等人确认中），窗口延长到 ${CONFIRM_WAIT_MS / 1000}s")
+                            deadline = android.os.SystemClock.elapsedRealtime() + CONFIRM_WAIT_MS
+                            continue
+                        }
+                        p = q
+                        break
+                    }
                     if (p != null) {
                         val echo = ConsentWire.parseEcho(p.second)
                         if (echo != null && echo.contentEquals(nonce)) {
                             outcome = when (p.first) {
                                 ConsentWire.PKT_ACCEPT -> {
-                                    // 同意包里带了对方热点的地址（15 字节，见 ConsentWire.accept）
-                                    val ip = ConsentWire.ipOf(p.second)
-                                    if (ip.matches(Regex("^\\d{1,3}(\\.\\d{1,3}){3}$"))) {
-                                        lastAcceptedIp = ip
-                                        FileLog.i(TAG, "ACCEPT 里带的地址：$ip")
+                                    // 应答里带了对方热点的 (名字, 口令, 地址)
+                                    val ap = ConsentWire.apOf(p.second)
+                                    if (ap != null) {
+                                        if (ap.third.matches(Regex("^\\d{1,3}(\\.\\d{1,3}){3}$"))) {
+                                            lastAcceptedIp = ap.third
+                                        }
+                                        if (ap.first.isNotBlank()) lastApSsid = ap.first
+                                        if (ap.second.isNotBlank()) lastApPass = ap.second
+                                        FileLog.i(
+                                            TAG,
+                                            "ACCEPT：热点=${ap.first.ifBlank { "(空)" }} 地址=${ap.third.ifBlank { "(空)" }}",
+                                        )
+                                    }
+                                    // A=平板（本机发起、对端是手机）时凭据已经在包里；反过来
+                                    // 本机是手机、对端是平板时，热点得由本机开起来再推给它。
+                                    if (com.androidshare.home.Role.isPhone(ctx)) {
+                                        val mine = com.androidshare.home.net.SoftApHostService
+                                            .startAndWait(ctx, 8_000)
+                                        if (mine != null) {
+                                            lastApSsid = mine.first
+                                            lastApPass = mine.second
+                                            lastAcceptedIp = mine.third
+                                            runCatching {
+                                                link.write(
+                                                    PairWire.encode(
+                                                        ConsentWire.PKT_PUSH,
+                                                        ConsentWire.pushAp(mine.first, mine.second, mine.third),
+                                                    ),
+                                                )
+                                                FileLog.i(TAG, "已把热点凭据推送给对端：${mine.first}")
+                                            }
+                                        } else {
+                                            FileLog.w(TAG, "本机热点没起来，凭据推不出去")
+                                        }
                                     }
                                     Outcome.ACCEPTED
                                 }
@@ -446,6 +699,15 @@ class ConsentRunner(
         private const val TAG = "AndroidShareConsent"
 
         /** 一次请求最长允许多久；超过就认为上一次已经失联，允许重新发起。 */
-        private const val REQUEST_STALE_MS = 120_000L
+        private const val REQUEST_STALE_MS = 20_000L
+
+        /**
+         * 拿到对端回执之后，留给人确认的时间。
+         *
+         * 20 秒对"看验证码 + 核对 + 点一下"太紧：真机两次都是刚看到框就过期了，
+         * 再点「同意」只写进一条已关闭的链路，界面上就是"点了没反应、卡住了"。
+         * 90 秒够慢手慢脚点完，也不至于让人对着一个框干等太久。
+         */
+        private const val CONFIRM_WAIT_MS = 90_000L
     }
 }

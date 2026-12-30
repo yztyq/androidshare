@@ -427,9 +427,11 @@ class BlePair(private val ctx: Context) {
      * 两者没有交集，所以可以按 type 精确路由，不必靠"哪个通道最后建立"这种时序猜测。
      */
     private fun route(device: BluetoothDevice?, p: Pair<Int, ByteArray>) {
-        val isConsent = p.first == ConsentWire.PKT_REQ ||
-            p.first == ConsentWire.PKT_ACCEPT ||
-            p.first == ConsentWire.PKT_REJECT
+        // 按**区间**判断，不要逐个枚举 0x21/0x22/0x23。
+        // 真机踩过：PKT_PUSH(0x25)、PKT_BYE(0x26) 加上来之后这里没跟着补，断开通知
+        // 就被当成配对包 routing 到 hostLink(=null)，日志一句"配对通道没开，丢弃"，
+        // 对端根本不知道要关热点。授权类报文是 0x21 起的一段，整段归它。
+        val isConsent = p.first in ConsentWire.PKT_REQ..0x3F
         val l = if (isConsent) consentLink else hostLink
         if (l == null) {
             note("包 type=${p.first} ${p.second.size}B 到了，但${if (isConsent) "授权" else "配对"}通道没开，丢弃")

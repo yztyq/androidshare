@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
 import com.androidshare.home.NotifHub
+import android.content.Context
 import android.content.Intent
 import android.os.IBinder
 import android.util.Log
@@ -68,8 +69,36 @@ class SoftApHostService : Service() {
             // 不是「开一次就完」：这台机器的软 AP 带 AutoShutdownEnabled=true，
             // 空转约 10 分钟就被系统关掉（实测走了一轮：热点自己没了、平板掉线）。
             // 所以这里是常驻看护——掉了重新顶上，每轮把 NAT 补齐（幂等）。
+            //
+            // 但**没人用的时候不该一直开着**（用户明确要求：没连接就别开热点）。
+            // 所以看护循环里带一条空闲回收：热点上既没有链路、ARP 里也没有客户端，
+            // 持续 IDLE_STOP_MS 就自己收掉热点退场；下次有人点「建立连接」再由
+            // ensureChannel 重新拉起，热点只活在一次会话里。
+            var idleSince = 0L
             while (!Thread.currentThread().isInterrupted) {
                 if (!ensureApUp(s)) notify(NotifHub.text(AppState.connected, true))
+
+                val busy = AppState.connected || AppState.casting || AppState.mirroring ||
+                    (apIface?.let { learnedPeers(it).isNotEmpty() } == true)
+                val now = System.currentTimeMillis()
+                if (busy) {
+                    idleSince = 0L
+                } else {
+                    if (idleSince == 0L) idleSince = now
+                    if (now - idleSince >= IDLE_STOP_MS) {
+                        FileLog.i(TAG, "热点空闲 ${now - idleSince}ms 无人接入，收掉热点并退场")
+                        sh("cmd wifi stop-softap")
+                        s.apSsidInUse = ""
+                        s.apPassInUse = ""
+                        apIface = null
+                        appliedMac = ""
+                        whitelistApplied = false
+                        AppState.apUp = false
+                        stopSelf()
+                        return@execute
+                    }
+                }
+
                 // 每轮 ensureApUp 要问 `dumpsys tethering` 和 `cmd wifi`，全是找 system_server
                 // 要答案，频率太高就是往整机的负载上加码（这台平板内存本来就吃紧）。
                 // 通道已经连上时说明一切正常，把间隔拉开；还没连上才按 15 秒盯。
@@ -231,7 +260,13 @@ class SoftApHostService : Service() {
         val who = suOnce("id -u; id -Z; getenforce", 8).replace("\n", " ").trim().take(120)
         FileLog.i(TAG, "start-softap $ssid(场次 $sess) -> ${out.length}B [$brief] ; root=[$who]")
         val ok = brief.isNotEmpty() && !out.contains("Invalid args") && !out.contains("Exception")
-        if (ok) s.apSsidInUse = ssid else s.apSsidInUse = ""
+        if (ok) {
+            s.apSsidInUse = ssid
+            s.apPassInUse = pwd
+        } else {
+            s.apSsidInUse = ""
+            s.apPassInUse = ""
+        }
         return ok
     }
 
@@ -423,6 +458,13 @@ class SoftApHostService : Service() {
         // 先掐掉看护线程，再关热点：反过来的话看护线程会把刚关掉的热点又拉起来。
         worker.shutdownNow()
         val iface = apIface
+        // 内存里的接口名不算数，落盘的 ssid/口令也要一起清。
+        // 留着它们，下一次 startAndWait 会立刻读到"热点就绪"并把这套凭据报给平板，
+        // 而热点其实刚被关掉 —— 平板拿着作废的名字连 20 秒，最后还是失败。
+        val s = AppSettings(this)
+        s.apSsidInUse = ""
+        s.apPassInUse = ""
+        AppState.apUp = false
         // 清理丢到独立线程：onDestroy 跑在主线程，同步执行一串 iptables 会直接 ANR。
         Thread {
             if (iface != null) clearWhitelist(iface)
@@ -435,7 +477,6 @@ class SoftApHostService : Service() {
 
     companion object {
         private const val TAG = "AndroidShareSoftAp"
-        private const val CHANNEL = "androidshare_softap"
         private const val NOTIF_ID = NotifHub.ID
 
         /** 看护周期。自动认客户端也靠它：平板连上来后最多这么久就被信任放行。 */
@@ -444,10 +485,57 @@ class SoftApHostService : Service() {
         /** 通道已连上之后的看护间隔。 */
         private const val SETTLED_MS = 60_000L
 
+        /** 热点上一个人都没有、也没有链路时，最多再撑这么久就收掉（给对端接进来的余地）。 */
+        private const val IDLE_STOP_MS = 120_000L
+
         /** 单条 root 命令的上限，防止 su 卡住把看护线程挂死。 */
         private const val SHELL_TIMEOUT_SEC = 20L
 
         /** su 的候选路径：不同 ROM 放的位置完全不同，写死一个必然在某台机器上失败。 */
         private val SU_PATHS = listOf("su", "/debug_ramdisk/su", "/system/xbin/su", "/sbin/su", "/system/bin/su")
+
+        /**
+         * 建连流程用：确保热点在跑，并同步取回对端要用的 (热点名, 口令, 地址)。
+         *
+         * 手机点完"同意"就该把这三样直接告诉平板（见 ConsentWire.accept），
+         * 让平板一次连对，而不是自己按 pairKey + 场次去猜。热点从 0 起到就绪
+         * 实测 3–8 秒，这里给 12 秒上限。
+         */
+        fun startAndWait(ctx: Context, timeoutMs: Long = 8_000): Triple<String, String, String>? {
+            val s = AppSettings(ctx)
+            runCatching {
+                ctx.startForegroundService(Intent(ctx, SoftApHostService::class.java))
+                com.androidshare.share.AppState.apUp = true
+            }
+            val end = System.currentTimeMillis() + timeoutMs
+            val ipRe = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")
+            while (System.currentTimeMillis() < end) {
+                val ssid = s.apSsidInUse
+                // 认领来的热点（热点本来就在跑、看护循环没重新 startAp）没有把口令
+                // 落盘，这里按当前场次补算一份：同一场次内它一定就是热点实际用的口令，
+                // 否则会卡在"热点就绪了但凭据取不到"，白白耗掉整个确认窗口。
+                if (ssid.isNotBlank() && s.apPassInUse.isBlank()) {
+                    val derived = runCatching {
+                        ApIdentity.passphrase(store(ctx), s.apPassphrase)
+                    }.getOrNull()
+                    if (!derived.isNullOrBlank()) s.apPassInUse = derived
+                }
+                val pass = s.apPassInUse
+                val ip = com.androidshare.share.AppState.apIp
+                if (ssid.isNotBlank() && pass.isNotBlank() && ipRe.matches(ip)) {
+                    return Triple(ssid, pass, ip)
+                }
+                try {
+                    Thread.sleep(300)
+                } catch (_: InterruptedException) {
+                    return null
+                }
+            }
+            FileLog.w(TAG, "热点在 ${timeoutMs}ms 内没就绪，凭据取不到")
+            return null
+        }
+
+        private fun store(ctx: Context): com.androidshare.pair.PairStore =
+            com.androidshare.pair.PairStore(ctx)
     }
 }

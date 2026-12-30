@@ -87,7 +87,7 @@ class HomeActivity : Activity() {
     private val ble by lazy { BlePair(this) }
 
     /** 二次连接的请示/许可：一律先问过对端，才允许开热点建通道。 */
-    private val consent by lazy { ConsentRunner(ble, pairStore) }
+    private val consent by lazy { ConsentRunner(this, ble, pairStore) }
 
     /** 在后台收到的建连请求：回到前台再弹，避免"对方在问、这台界面没反应"。 */
     private var pendingAsk: ConsentRunner.Ask? = null
@@ -220,6 +220,36 @@ class HomeActivity : Activity() {
             runCatching { LinkServerService.start(this) }
                 .onFailure { toast("监听启动失败：${it.message}") }
         }
+
+        // 对端点「断开连接」时走这里：谁开的热点谁关——手机收到就 stop-softap，
+        // 平板只做本地收尾（它没有关别人热点的能力，也不需要等回执）。
+        consent.onPeerBye = { onPeerBye() }
+    }
+
+    /**
+     * 对端要断开：本地按角色收尾。
+     *
+     * 断开这件事**不需要握手**：热点一消失，平板自然就没连线了，所以这里只管
+     * “把热点关掉 / 把接入撤掉 + 清状态”。平板解除与这个热点的绑定后，系统自己
+     * 会回到家里那个 Wi-Fi，界面下一轮 refresh 就是“未连接”。
+     */
+    private fun onPeerBye() {
+        val who = pairStore.active()?.peerName?.ifBlank { "对端" } ?: "对端"
+        FileLog.i(TAG, "对端（$who）请求断开：${if (settings.isSender) "关热点" else "撤接入"}")
+        settings.wantChannel = false
+        stopService(ScreenCaptureService.stopIntent(this))
+        stopService(MirrorService.stopIntent(this))
+        startService(LinkService.stopIntent(this))
+        // 手机：停掉热点宿主服务 → onDestroy 里 stop-softap + 清白名单；
+        // 平板：停掉接入服务，不再抢 Wi-Fi。
+        stopService(Intent(this, SoftApHostService::class.java))
+        stopService(Intent(this, SoftApClient::class.java))
+        AppState.netSharing = false
+        AppState.apUp = false
+        AppState.casting = false
+        AppState.clearLink()
+        toast("「$who」已断开${if (settings.isSender) "，热点已关闭" else ""}")
+        refresh()
     }
 
     /**
@@ -374,9 +404,10 @@ class HomeActivity : Activity() {
         // 已配对就待命：对端点「建立连接」时要能立刻问到我。
         // 不待命的话，对端只能看到「对端未响应」，用户会以为功能坏了。
         if (pairStore.isPaired && !consent.isServing) {
+            consent.onPeerAp = { ssid, pass, ip -> rememberPeerAp(ssid, pass, ip) }
             consent.startServing { ask -> showConsentAsk(ask) }
         }
-        // 在后台时收到的建连请求先攒着，回到前台立刻补弹，别让它超时作废
+        // 在后台收到的建连请求先攒着，回到前台立刻补弹，别让它超时作废
         pendingAsk?.let {
             pendingAsk = null
             showConsentAsk(it)
@@ -649,6 +680,8 @@ class HomeActivity : Activity() {
         }
         toast("已向「$who」请求建立连接，等待对方确认")
         FileLog.i(TAG, "向 $peerId（$who）发起建连请求（蓝牙信令）")
+        // 对端（手机）把热点名/口令直接报过来：平板照着连，一次就对。
+        consent.onPeerAp = { ssid, pass, ip -> rememberPeerAp(ssid, pass, ip) }
         consent.request(
             peerId,
             onPeerIp = { ip ->
@@ -709,28 +742,139 @@ class HomeActivity : Activity() {
             return
         }
         val name = ask.peerName.ifBlank { "对端设备" }
-        AlertDialog.Builder(this)
-            .setTitle("「$name」请求建立连接")
-            .setMessage(
-                "验证码  ${ask.code}\n\n" +
-                    "请确认对方屏幕上显示的是同一组数字，再点同意。\n" +
-                    "同意之后才会开热点、建通道。",
-            )
-            .setPositiveButton("同意") { _, _ ->
-                ask.respond(true)
-                toast("已同意，正在建通道")
-                ensureChannel()
+        // 这里**不用 AlertDialog 的 setPositiveButton**。
+        //
+        // 真机现象：框在屏幕上看得清清楚楚，「同意」怎么点都没反应；同一坐标用
+        // `adb shell input tap` 注入却立刻生效（日志当场出现"回 ACCEPT"）。也就是说
+        // 逻辑和坐标都没错，是系统对话框那条按钮面板（由主题提供）在 ColorOS 上没接住触摸。
+        // 改成自己拼的 Dialog + 普通 Button：点击直接落在自己的 View 上，跟主题、
+        // 按钮面板、窗口动画都无关。
+        val dp = resources.displayMetrics.density
+        fun px(v: Int) = (v * dp).toInt()
+        val box = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            setPadding(px(22), px(20), px(22), px(12))
+            setBackgroundColor(0xFFFFFFFF.toInt())
+            minimumWidth = px(300)
+        }
+        box.addView(android.widget.TextView(this).apply {
+            text = "「$name」请求与本机连接"
+            textSize = 18f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setTextColor(0xFF1A1A1A.toInt())
+        })
+        // 用户 2026-12-30 定：这一步只确认"要不要连"，不再让两端对验证码。
+        // 码还照旧算、照旧写日志（排查用），只是不摆在界面上——两台设备都是自己的，
+        // 多一步对数字只会让人多点一下、多等二十秒。
+        box.addView(android.widget.TextView(this).apply {
+            text = "同意后开始建连，本机自动接入对方热点。"
+            textSize = 14f
+            setTextColor(0xFF666666.toInt())
+            setPadding(0, px(10), 0, px(6))
+            setLineSpacing(px(4).toFloat(), 1f)
+        })
+        val row = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.END
+            setPadding(0, px(16), 0, 0)
+        }
+        val btnReject = android.widget.Button(this).apply { text = "拒绝" }
+        val btnAgree = android.widget.Button(this).apply { text = "同意" }
+        row.addView(
+            btnReject,
+            android.widget.LinearLayout.LayoutParams(px(92), android.widget.LinearLayout.LayoutParams.WRAP_CONTENT),
+        )
+        row.addView(
+            btnAgree,
+            android.widget.LinearLayout.LayoutParams(px(100), android.widget.LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                leftMargin = px(10)
+            },
+        )
+        box.addView(row)
+        val dlg = android.app.Dialog(this).apply {
+            setContentView(box)
+            setCancelable(false)
+        }
+        btnReject.setOnClickListener {
+            ask.respond(false)
+            toast("已拒绝本次连接请求")
+            runCatching { if (dlg.isShowing) dlg.dismiss() }
+        }
+        fun agreeNow() {
+            consent.onPeerAp = { ssid, pass, ip -> rememberPeerAp(ssid, pass, ip) }
+            ask.respond(true)
+            toast("已同意，正在建通道")
+            runCatching { if (dlg.isShowing) dlg.dismiss() }
+            // 起服务、读路由这些别压在 UI 线程上：一步没做完，整块界面就是"点了没反应"。
+            Thread { ensureChannel() }.apply { isDaemon = true; start() }
+        }
+        btnAgree.setOnClickListener { agreeNow() }
+        // 整个框都当"同意"：真机上出现过「拒绝能点、同意点不动」，既然这一步的默认
+        // 期望就是同意，那就别让点击只落在一个 100dp 的小按钮上——点框里任何地方都算。
+        box.setOnClickListener { agreeNow() }
+        // 请求只有一段寿命（发起方那边等着应答）。到点必须把这个框收掉：
+        // 留着它，用户点了"同意"其实是在往一条已经关掉的链路上写，界面上就是一直没反应。
+        ask.onExpire = {
+            runCatching { if (dlg.isShowing) dlg.dismiss() }
+            toast("请求已过期，请重新点「建立连接」")
+        }
+        runCatching { dlg.show() }
+            .onFailure {
+                FileLog.w(TAG, "确认框弹不出来：${it.message}")
+                toast("「$name」请求建连，但确认框弹不出来")
             }
-            .setNegativeButton("拒绝") { _, _ ->
-                ask.respond(false)
-                toast("已拒绝本次连接请求")
-            }
-            .setCancelable(false)
-            .show()
     }
 
-    /** 把 [PairStore.active] 的密钥与热点口令同步进认证层（配对成功、切换设备、解绑后都要走一遍）。 */
-    private fun syncActiveKey(d: PairStore.Device?) {
+    /**
+     * 记下手机报来的热点凭据（热点名 / 口令 / 地址），并直接去接。
+     *
+     * 这里**不再弹二次确认**。凭据是手机在"同意建连"之后主动报过来的，热点名和口令
+     * 都没有需要人判断的东西；再插一层"连接 XXX 的热点？"只会把流程卡住（真机实测
+     * 平板就停在那个弹窗上，人不在跟前就再也不往下走）。人在手机那头已经确认过一次了。
+     */
+    private fun rememberPeerAp(ssid: String, pass: String, ip: String) {
+        if (ssid.isBlank()) return
+        val ipOk = ip.matches(Regex("^\\d{1,3}(\\.\\d{1,3}){3}$"))
+        if (ipOk) {
+            peerIpFromBle = ip
+            if (settings.host != ip) settings.host = ip
+        }
+        if (settings.isSender) {
+            FileLog.i(TAG, "本机是热点宿主，凭据无需再确认：$ssid")
+            return
+        }
+        FileLog.i(TAG, "收到手机热点凭据：$ssid 地址=${ip.ifBlank { "(空)" }}，直接接入")
+        applyPeerAp(ssid, pass, ip)
+    }
+
+    private fun applyPeerAp(ssid: String, pass: String, ip: String) {
+        settings.peerApSsid = ssid
+        settings.peerApPass = pass
+        if (ip.matches(Regex("^\\d{1,3}(\\.\\d{1,3}){3}$"))) {
+            peerIpFromBle = ip
+            if (settings.host != ip) settings.host = ip
+        }
+        FileLog.i(TAG, "用户确认接入热点：$ssid")
+        // 接热点和连 7303 是同一件事的两半，必须一起立起来。
+        //
+        // 真机踩过：这里只起了 SoftApClient，Wi-Fi 明明通了（平板 wlan0 拿到 10.57.86.x），
+        // 可两端界面都写"未连接"——因为 wantChannel 还停在上次断开时的 false，
+        // 前台那脚补连看它一眼就跳过了，谁都不去连手机的 7303。
+        settings.wantChannel = true
+        AppState.apUp = true
+        // 平板角色：让热点接入服务立刻按这份凭据去连
+        runCatching { startForegroundService(Intent(this, SoftApClient::class.java)) }
+            .onFailure { FileLog.w(TAG, "起热点接入服务失败：${it.message}") }
+        if (ip.matches(Regex("^\\d{1,3}(\\.\\d{1,3}){3}$"))) {
+            // 软 AP 网段没有默认路由，对端地址只能来自蓝牙里报过来的这个 ip。
+            runCatching {
+                startForegroundService(LinkService.startIntent(this, ip, settings.channelPort))
+            }.onFailure { FileLog.w(TAG, "起链路失败：${it.message}") }
+        }
+        toast("正在连接热点 $ssid")
+    }
+
+    /** 把 [PairStore.active] 的密钥与热点口令同步进认证层（配对成功、切换设备、解绑后都要走一遍）。 */    private fun syncActiveKey(d: PairStore.Device?) {
         Pairing.usePairKey(d?.pairKey)
         if (d == null) return
         val pwd = Pairing.apPassphrase(d.pairKey)
@@ -770,6 +914,18 @@ class HomeActivity : Activity() {
      * 配对关系保留：断开的是连接，不是这份信任，下次还能直接用。
      */
     private fun disconnectAll() {
+        // 谁是热点宿主，谁负责关热点。
+        //  - 本机是手机：下面 stopService(SoftApHostService) 走 onDestroy 直接 stop-softap，
+        //    平板侧靠“热点没了”自然就断开；
+        //  - 本机是平板：自己没有关别人热点的能力，先请手机去关。
+        // 两端都顺手发一条 BYE：对面收到就立刻收尾，收不到也不会卡住——
+        // 手机会在 120 秒空闲回收时收掉热点，平板会自己扫到"热点已消失"后停止重连。
+        val onAp = AppState.connected || AppState.apUp
+        FileLog.i(TAG, if (settings.isSender) "手机断开：关热点并通知平板" else "平板断开：请手机关热点")
+        consent.tellPeerStop { ok ->
+            FileLog.i(TAG, "断开通知${if (ok) "已送达" else "没送到，等对端自己收尾"}")
+        }
+
         stopService(ScreenCaptureService.stopIntent(this))
         stopService(MirrorService.stopIntent(this))
         startService(LinkService.stopIntent(this))
@@ -777,6 +933,13 @@ class HomeActivity : Activity() {
         stopService(Intent(this, SoftApClient::class.java))
         stopService(Intent(this, P2pHostService::class.java))
         stopService(Intent(this, P2pClient::class.java))
+
+        // 平板这边还要把 Wi-Fi 关联撤掉：否则仍挂在一个“没有出口的热点”上，
+        // 界面写着未连接、上网却是断的。只在刚才真走过热点链路时做，别去动家里那个 Wi-Fi。
+        if (!settings.isSender && onAp) {
+            runCatching { com.androidshare.home.net.RootShell.exec("cmd wifi disconnect", 10) }
+                .onFailure { FileLog.w(TAG, "断开 Wi-Fi 失败：${it.message}") }
+        }
 
         settings.wantChannel = false
         AppState.netSharing = false
@@ -1292,13 +1455,11 @@ class HomeActivity : Activity() {
                 beaconOn = true
                 refresh()
                 if (!quiet) toast(getString(R.string.beacon_waiting))
-                val agent = newAgent() ?: run {
-                    try {
-                        ch.close()
-                    } catch (_: Exception) {
-                    }
-                    return@post
-                }
+                // 被动侧不跟主动侧抢 [pairAgent] 那个槽：以前这里也调 newAgent()，
+                // 平板那边只要残留一个主动侧的僵尸状态机，手机端"被连进来"时就建不出
+                // 状态机，只能把通道一关——表现成对端永远等不到回应。
+                hostAgent?.let { runCatching { it.cancel() } }
+                val agent = makeAgent()
                 hostAgent = agent
                 agent.runOnChannel(false, ch, object : PairAgent.Listener {
                     override fun onWaiting() = Unit
@@ -1363,6 +1524,17 @@ class HomeActivity : Activity() {
         // 否则两套通道同时对端说话，界面和密钥都会打架。
         stopHostChannel()
 
+        // 主动发起是用户刚点下的动作，优先级高于任何残留状态机。
+        // 以前这里只判断"有没有旧 agent"，有就直接放弃——可旧 agent 可能是上一次
+        // 失败后没走完 onFailed 留下的僵尸（界面早关了、通道早断了），结果这台机器
+        // 从此再也配对不成功，只能重启 App（真机复现：pairAgent=true finishing=false
+        // → 新建状态机失败 → 关通道）。所以这里先作废旧的重建。
+        pairAgent?.let { old ->
+            FileLog.w(TAG, "pairAsInitiator：清掉残留的旧配对状态机重建")
+            runCatching { old.cancel() }
+            pairAgent = null
+        }
+
         val agent = newAgent() ?: run {
             FileLog.w(TAG, "pairAsInitiator：新建状态机失败（已有配对在进行），关通道")
             try {
@@ -1424,9 +1596,14 @@ class HomeActivity : Activity() {
         beaconOn = false
         hostAgent?.cancel()
         hostAgent = null
-        try {
-            ble.stopBeacon()
-        } catch (_: Exception) {
+        // 授权待命要用同一条广播被对端找到，这里不能连它一起撤。
+        // 以前无条件 stopBeacon：配对一结束广播就没了，对端下次点「建立连接」
+        // 扫 3 秒扫到 0 台，直接判「没扫到任何装了本 App 的设备」——真机复现过。
+        if (!consent.isServing) {
+            try {
+                ble.stopBeacon()
+            } catch (_: Exception) {
+            }
         }
     }
 
@@ -1444,19 +1621,20 @@ class HomeActivity : Activity() {
     // ---- 旧的 TCP 配对入口（手填 IP / 监听 7302）已废弃：
     // 配对必须能在"两端都还没有网络"时完成，所以整条流程搬到了蓝牙上。
 
+    private fun makeAgent(): PairAgent = PairAgent(pairStore).also {
+        it.deviceName = DeviceInfo.model(this)
+        // 这三项随 HELLO 一起过去，对端首页右列就能显示，不用配完再单独问一遍
+        it.deviceVersion = DeviceInfo.version()
+        it.devicePlatform = DeviceInfo.platform()
+        it.deviceKernel = DeviceInfo.kernel()
+    }
+
     private fun newAgent(): PairAgent? {
         if (pairAgent != null) {
             toast("已有配对流程在进行")
             return null
         }
-        return PairAgent(pairStore).also {
-            it.deviceName = DeviceInfo.model(this)
-            // 这三项随 HELLO 一起过去，对端首页右列就能显示，不用配完再单独问一遍
-            it.deviceVersion = DeviceInfo.version()
-            it.devicePlatform = DeviceInfo.platform()
-            it.deviceKernel = DeviceInfo.kernel()
-            pairAgent = it
-        }
+        return makeAgent().also { pairAgent = it }
     }
 
     private fun endPair(msg: String) {
@@ -1503,7 +1681,19 @@ class HomeActivity : Activity() {
         ui.post(block)
     }
 
+    /**
+     * 弹一条短提示。
+     *
+     * 必须容忍从没有 Looper 的后台线程调用：`ensureChannel()` 这类"起服务 + 读路由"的重活
+     * 已经挪到工作线程里跑了，它中途还要 toast。直接 `Toast.makeText(...).show()` 会抛
+     * `Can't toast on a thread that has not called Looper.prepare()` 把整个进程打死
+     * （真机崩在 showConsentAsk 点「同意」那一下）。没有 Looper 就 post 回主线程。
+     */
     private fun toast(s: String) {
+        if (Looper.myLooper() == null) {
+            post { runCatching { Toast.makeText(this, s, Toast.LENGTH_SHORT).show() } }
+            return
+        }
         Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
     }
 

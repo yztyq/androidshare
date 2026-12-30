@@ -794,3 +794,39 @@ F6-B1 平板下行通话没声音、F8 网络共享 root、F3 投屏中途重连
 - **未完成**：整段四包握手没有在"对端正在广播"的窗口里跑完（手机屏幕休眠后广播被系统压制，连续几次扫描 0 台）；配对码确认本来也需要人点，因此本轮只验到"通道就绪"。
 - 手机端仍是 13:06 那版（签名不一致，`install -r` 报 `INSTALL_FAILED_UPDATE_INCOMPATIBLE`），**主机侧 `onMtuChanged` 与 closer 修复要等手机重装后才生效**。
 
+
+## 2026-12-30 夜：断开协议、建连确认框、接热点即连链路
+
+**断开（用户口径：热点消失即断开）**
+
+| 文件 | 改动 | 性质 |
+| --- | --- | --- |
+| `ble/LinkConsent` | 新增 `PKT_BYE 0x26`；`PKT_PUSH` 由 `0x24` 改为 `0x25`（原值撞了 `PKT_STALE`）；新增 `PKT_RCV 0x27` | 协议补两条信令 |
+| `ble/BlePair.route` | 授权报文由"逐个枚举 REQ/ACCEPT/REJECT"改为区间 `p.first in PKT_REQ..0x3F` | **真 bug**：`PKT_BYE` 不在枚举里 → 被当成配对包投给 `hostLink(=null)` → 日志"配对通道没开，丢弃"，平板永远收不到断开通知 |
+| `home/ConsentRunner` | 读循环识别 `PKT_BYE` → `onPeerBye`；新增 `tellPeerStop()` 扫附近 3 台写 BYE | 谁能开热点谁才能关热点，平板只能请手机去关 |
+| `home/net/SoftApHostService` | `onDestroy` 清 `apSsidInUse/apPassInUse` + `AppState.apUp=false` | 不然下次建连会把作废凭据报给平板 |
+| `home/net/SoftApClient` | **先扫再连**：`apInScan(ssid)` 判对端热点在不在，连续 2 次扫不到直接判对方已断开、停 7303、`stopSelf` | 原来先把三个候选挨个 `connect-network` 试完再判，断开后要拖 40 秒 |
+
+**建连确认框**
+
+| 改动 | 原因 |
+| --- | --- |
+| 去掉验证码显示，只留"请求建立连接 / 同意后自动接入对方热点" | 用户 2026-12-30 定：两台都是自己的设备，对数字只会多等二十秒 |
+| 确认框改成自绘 `Dialog` + 普通 `Button`，且**整块内容区都可点=同意** | 真机：系统对话框的按钮怎么点都没反应，而 `adb input tap` 同坐标能进 → ColorOS 按钮面板没接住触摸 |
+| `Ask` 带 `expired/answered`，到点 `onExpire()` 主动关框 | 僵尸框：过期后框还在，点了只往关掉的链路写，看着像"卡死" |
+| `PKT_RCV` 回执 + `CONFIRM_WAIT_MS 90s` | 发起方先等 20 秒拿回执，拿到就把窗口放到 90 秒；人慢一点也不至于框先退掉 |
+| `toast()` 无 Looper 时 post 回主线程 | **崩溃修复**：`ensureChannel()` 挪到工作线程后它内部 toast → `Can't toast on a thread that has not called Looper.prepare()` 整进程被杀 |
+| 已连接时收到 REQ 直接回 ACCEPT，不再弹框 | 对端重复发起时平板会多弹一个"第二张票"，人点它必然无效 |
+
+**接热点 ≠ 连接完成**
+
+| 改动 | 原因 |
+| --- | --- |
+| `rememberPeerAp` 不再弹"连不连这个热点"的二次确认，直接 `applyPeerAp` | 二次确认把人卡死在弹窗上，凭据本身没有需要判断的东西 |
+| `applyPeerAp` 里 `settings.wantChannel = true` + 立刻 `startForegroundService(LinkService)` | **根因**：之前只起 `SoftApClient`，Wi-Fi 通了（平板 wlan0=10.57.86.106）但 `wantChannel` 还是上次断开留下的 false，前台补连一眼跳过 → 两端都显示"未连接" |
+
+**真机验收（NX809J 手机 + HA2245SK 平板）**
+
+- 4-1 全链路：`PKT_PUSH → 直接接入热点 ASxxxx → wlan0 拿 10.57.86.x → LinkService → 7303 → ALsim 信号 level=2`。
+- 断开：手机点断开 → `已发 BYE` → 平板 `对端请求断开：撤接入` → 链路停、`as_alsim.signal` 删除、状态栏 AL-sim 撤掉。
+- 确认框手指可点（拒绝/同意都验过），过期会自动收框。

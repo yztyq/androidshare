@@ -96,27 +96,120 @@ object ConsentWire {
     fun echo(nonce: ByteArray): ByteArray = nonce
 
     /**
-     * 同意时**顺带把热点地址一起回过去**：`nonce(8) | len(1) | ip`。
+     * 同意时把**热点三件套一起回过去**：`nonce(8) | sLen | ssid | pLen | pass | iLen | ip`。
      *
      * 为什么不用"事后再去读 CHAR_IP"：那要再开一条 GATT 连接，而此刻对端正忙着
      * 起软 AP，实测读 4 轮全是「读取超时」。这条应答通道本来就已经开着、一问一答
-     * 走完就关，把 15 个字节塞进去零成本，而且拿到的就是"我同意你连我的这个地址"。
+     * 走完就关，把凭据塞进去零成本。
+     *
+     * 为什么连热点名和口令也要给：平板自己是算得出来的，但"算"依赖两端 pairKey 一致、
+     * 时间场次同桶；真机上两边场次差一点点就是三个候选轮流连、全部失败。手机既然
+     * 已经把热点开起来了，直接报现值最省事。
      */
-    fun accept(nonce: ByteArray, ip: String): ByteArray {
-        val b = ip.toByteArray(Charsets.UTF_8)
-        val out = java.io.ByteArrayOutputStream(NONCE_LEN + 1 + b.size)
+    fun accept(nonce: ByteArray, ssid: String, pass: String, ip: String): ByteArray {
+        val out = java.io.ByteArrayOutputStream(96)
         out.write(nonce)
-        out.write(b.size.coerceAtMost(60))
-        out.write(b, 0, b.size.coerceAtMost(60))
+        for (s in listOf(ssid, pass, ip)) {
+            val b = s.toByteArray(Charsets.UTF_8)
+            val n = b.size.coerceAtMost(60)
+            out.write(n)
+            out.write(b, 0, n)
+        }
         return out.toByteArray()
     }
 
-    /** 从 ACCEPT 里取地址；REJECT 只有 nonce，取到的是空串。 */
-    fun ipOf(payload: ByteArray): String {
-        if (payload.size <= NONCE_LEN + 1) return ""
+    /** 旧格式（只有地址）留给"对端还是老版本"的兼容场景。 */
+    fun ipOf(payload: ByteArray): String = apOf(payload)?.third ?: ""
+
+    /**
+     * 解析 ACCEPT 里的 (热点名, 口令, 地址)；老版本只有地址时前两项为空串。
+     *
+     * 新格式三个长度段必须首尾正好对齐，否则按老格式（nonce|len|ip）解，避免把
+     * 老包的残余字节误读成热点名。
+     */
+    fun apOf(payload: ByteArray): Triple<String, String, String>? {
+        if (payload.size <= NONCE_LEN) return null
+        // 先按新格式（nonce + 三段长度前缀）解，三段必须首尾正好对齐
+        var pos = NONCE_LEN
+        val parts = ArrayList<String>(3)
+        var shaped = true
+        for (k in 0 until 3) {
+            if (pos >= payload.size) {
+                shaped = false
+                break
+            }
+            val len = payload[pos].toInt() and 0xFF
+            pos += 1
+            if (len == 0) {
+                parts += ""
+            } else if (pos + len <= payload.size) {
+                parts += String(payload, pos, len, Charsets.UTF_8)
+                pos += len
+            } else {
+                shaped = false
+                break
+            }
+        }
+        if (shaped && parts.size == 3) {
+            return Triple(parts[0].trim(), parts[1].trim(), parts[2].trim())
+        }
+        // 退回老格式：nonce | len | ip
         val len = payload[NONCE_LEN].toInt() and 0xFF
-        if (len <= 0 || NONCE_LEN + 1 + len > payload.size) return ""
-        return String(payload, NONCE_LEN + 1, len, Charsets.UTF_8).trim()
+        if (len <= 0 || NONCE_LEN + 1 + len > payload.size) return null
+        val ip = String(payload, NONCE_LEN + 1, len, Charsets.UTF_8).trim()
+        return Triple("", "", ip)
+    }
+
+    /** 手机是发起方时，收到平板的 ACCEPT 之后把热点凭据补发给它。 */
+    const val PKT_PUSH = 0x25
+
+    /**
+     * 「我要断开，请把热点关掉」。
+     *
+     * 谁能开热点，谁才能关热点。平板点断开时自己没有关热点的能力，只能请手机去关；
+     * 手机收到就 stop-softap。断开本身不等回执——热点一消失，平板自然就没连线了，
+     * 这条信令只是把这个过程从「等到空闲回收」加速到「立刻」。
+     */
+    const val PKT_BYE = 0x26
+
+    /**
+     * 「请求已收到，正在等人点头」。
+     *
+     * 没有这条回执时，发起方只能干等一个固定窗口：人要是慢了几秒（看验证码、放下手里的东西、
+     * 屏幕刚点亮），窗口就过期了，弹窗这边再点「同意」也只是往一条收掉的链路里写——真机两次
+     * 都卡在这里。应答方收到 REQ 立刻回这条，发起方据此把窗口从 20 秒延到给人确认的长度。
+     * 回执 echo 原 nonce，和 ACCEPT/REJECT 同一套校验。
+     */
+    const val PKT_RCV = 0x27
+
+    fun pushAp(ssid: String, pass: String, ip: String): ByteArray {
+        val out = java.io.ByteArrayOutputStream(96)
+        for (s in listOf(ssid, pass, ip)) {
+            val b = s.toByteArray(Charsets.UTF_8)
+            val n = b.size.coerceAtMost(60)
+            out.write(n)
+            out.write(b, 0, n)
+        }
+        return out.toByteArray()
+    }
+
+    fun parsePushAp(payload: ByteArray): Triple<String, String, String>? {
+        var pos = 0
+        val parts = ArrayList<String>(3)
+        repeat(3) {
+            if (pos >= payload.size) return null
+            val len = payload[pos].toInt() and 0xFF
+            pos += 1
+            if (len > 0 && pos + len <= payload.size) {
+                parts += String(payload, pos, len, Charsets.UTF_8)
+                pos += len
+            } else if (len == 0) {
+                parts += ""
+            } else {
+                return null
+            }
+        }
+        return Triple(parts[0].trim(), parts[1].trim(), parts[2].trim())
     }
 
     fun parseEcho(payload: ByteArray): ByteArray? =
