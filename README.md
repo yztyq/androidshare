@@ -84,13 +84,13 @@ HAL 那条路仍然有效、也没有被放弃，只是它要改 vendor 分区�
 
 **AndroidShare 走的是另一条路**：只用 `IRadio` / `TelephonyManager` / `SmsManager` 这些 AOSP 标准接口，自己拼一套。
 
-代价是平板侧要自己写 radio HAL，收益是**不绑厂商、不绑 SoC、可长期维护**。
+早期设计的代价是"平板侧要自己写 radio HAL"。实际推进下来发现这条路不是必须的：当前版本完全不写 HAL，用应用层服务 + LSPosed 注入就把短信、拨号、上网、投屏全部跑通了（见「现在到哪了」）。两条路的收益一致：**不绑厂商、不绑 SoC、可长期维护**。
 
 ---
 
 ## 能力分级（原设计，按 radio HAL 路线划分）
 
-这张表是**建库时按 HAL 路线定的验收分级**，原样保留，作为那条线继续推进时的对照。实际交付现状见上一节「现在到哪了」。
+这张表是**建库时按 HAL 路线定的验收分级**，原样保留，作为那条线继续推进时的对照。实际交付现状见前面的「现在到哪了」。
 
 | 档 | 能力 | 原设计依赖 | HAL 路线状态 | 实际落地 |
 |---|---|---|---|---|
@@ -108,6 +108,53 @@ L1 是 HAL 路线的唯一里程碑：打通 HAL / 传输 / 宿主三层，L2 �
 ---
 
 ## 架构
+
+### 一、实际交付的架构（应用层，v0.1.2）
+
+两端装的是**同一个 APK**，运行时按角色分流：手机那台当提供方，平板那台当使用方。
+
+```
+┌─ 平板（使用方，无基带）
+│  com.androidshare（app/home，同一份 APK）
+│   ├─ HomeActivity             三张卡：通信共享 / 网络共享 / 投屏
+│   ├─ SoftApClient             接热点看护；连上就是"已连接"的唯一判据
+│   ├─ LinkService        7303  信令 + 短信 / 拨号 / SIM 状态
+│   ├─ MirrorService      7301  收流 → MediaCodec 硬解 → 浮窗 TextureView
+│   ├─ CallAudioPlayer          通话下行：MODE_IN_COMMUNICATION 出声
+│   └─ ALsim 状态栏图标           跟随系统蓝牙图标定位，锁屏隐藏
+│  com.androidshare.nativedial（LSPosed 模块）
+│   └─ hook 自带拨号器 placeCall / 短信 sendTextMessage → 本通道
+└─
+
+        ↕  CSHR 自定义帧（AES-GCM）：7303 信令与数据 / 7301 投屏
+
+┌─ 手机（提供方，插卡 + 开热点）
+│  com.androidshare（同一份 APK）
+│   ├─ SoftApHostService        软 AP（wlan2）
+│   ├─ LinkServerService  7303  RIL 请求 → 真实 Telephony / SmsManager
+│   ├─ ScreenCaptureService     scrcpy-server 5.2 → H.264 → 7301
+│   └─ RootTap            7399  采 VOICE_DOWNLINK（通话下行音轨）
+└─
+```
+
+投屏流向（与通信流并行）：
+
+```
+手机                                        平板
+scrcpy-server 5.2（SurfaceControl 采集）      MediaCodec 硬解 → TextureView 浮窗
+        ↓ H.264 硬编                                  ↑
+   VIDEO_FRAME / VIDEO_CONFIG 分片 ───────────────────┘
+        ↑
+   INPUT（归一化坐标）←── 触摸 / 按键
+        ↓
+   scrcpy 控制通道注入
+```
+
+没有假 SIM、没有 `tun0`、没有自写 radio HAL：平板上的"SIM 状态"是本应用自己的界面加状态栏图标，短信与拨号由 LSPosed 把系统自带应用的动作接过来。
+
+### 二、早期设计的架构（radio HAL 路线，未开始）
+
+这一版是建库时画的，保留作后续分支的资产，当前代码并未实现。
 
 ```
 ┌─ 平板侧（无基带 Android）
@@ -135,25 +182,14 @@ L1 是 HAL 路线的唯一里程碑：打通 HAL / 传输 / 宿主三层，L2 �
 └─
 ```
 
-三个关键设计决策：
+原设计针对 HAL 路线的四个决策：
 
 1. **平板侧完全接管 radio**，不「借」厂商的 modem —— 避免 `IRadioConfig` 单例冲突
 2. **协议透传 Parcel 字节**，不重新设计 RIL 序列化 —— 省掉一整层 bug
 3. **信令与数据通道分离** —— BLE 跑信令（省电、常连），TCP 跑数据（带宽）
 4. **投屏不经过 HAL** —— 它和 Telephony 没有交集，只在同一条传输上跑另几类消息
 
-投屏流向（与上面的通信流完全并行）：
-
-```
-手机                                       平板
-MediaProjection / SurfaceControl            MediaCodec 解码 → SurfaceView
-        ↓ MediaCodec 硬编 H.264                      ↑
-   CSHR VIDEO_FRAME 分片  ──────────────────────────┘
-        ↑
-   CSHR INPUT（归一化坐标）←── 触摸 / 按键
-        ↓
-InputManager.injectInputEvent
-```
+第 4 条正是现在唯一按原设计落地的部分。
 
 详见 [docs/01-architecture.md](docs/01-architecture.md) 与 [docs/07-display-share.md](docs/07-display-share.md)。
 
@@ -164,37 +200,55 @@ InputManager.injectInputEvent
 ```
 androidshare/
 ├── settings.gradle.kts / build.gradle.kts / gradle/   Android 侧构建入口
-├── docs/               设计文档（架构 / 协议 / 设备矩阵 / 路线图 / 开源清点 / 移植方案 / 投屏 / 构建）
-├── third_party/
-│   └── cuttlefish-modem-simulator/   上游 modem 模拟器源码（Apache-2.0，原样引入）
-├── core/
-│   ├── cpp/            共用：帧编解码、加密（HAL 和 transport 用）
-│   └── kotlin/         共用：同上（手机侧 App 用）；含投屏解码与输入回流
-│                       └── src/test/resources/vectors.json  与 Python 对拍的测试向量
 ├── app/
+│   ├── home/           正式应用壳：一个 APK 两副面孔（采集 + 接收 + 通信共享 + 投屏 + 互传 + ALsim）
+│   ├── display-recv/   平板侧接收端（library，被 home 打包）：7301 收流 + 解码 + 输入回流
 │   └── display-demo/   投屏自环演示：本机验证 编码→分片→重组→解码→上屏
-├── hal/
-│   ├── template-hidl/  radio HAL 骨架 + 方法矩阵（HIDL 版，可直接移植）
-│   └── mtk-hidl/       MTK 具体实现（第一台设备目标）
-├── transport/          传输 daemon（两端共用一份；Python 参考实现已达标）
-├── phone/app/          手机侧采集端（MediaProjection → 硬编 → 分片 → 发送）；最终形态为 priv-app
+├── phone/app/          手机侧采集端（library，被 home 打包）：scrcpy-server 采集 + H.264
+├── core/
+│   ├── kotlin/         共用协议与投屏（CSHR 帧、AES-GCM、VideoDecoder、TextureShareView）
+│   │                   └── src/test/resources/vectors.json  与 Python 对拍的测试向量
+│   └── cpp/            共用：帧编解码、加密（HAL 路线用）
+├── lsp/
+│   ├── nativedial/     独立 APK：hook 自带拨号器 / 短信，改投本通道
+│   ├── vircomm/        OPPO vircomm 数据面桥（探索性，未启用）
+│   └── xposed-api-stub/ Xposed API 编译期桩
+├── magisk/             priv-app 形态的模块打包
 ├── devices/
-│   └── tb375fc/        设备专属：sepolicy、init rc、屏蔽清单
-└── tools/
-    ├── device-check.sh 设备准入自查
-    └── display-check/  投屏分片/重组验证（PC 侧，无依赖；含测试向量生成器）
+│   └── tb375fc/        设备专属：sepolicy、init rc、屏蔽清单（HAL 路线）
+├── design/             UI 大样图与素材
+├── docs/               设计文档（架构 / 协议 / 设备矩阵 / 路线图 / 开源清点 / 移植 / 投屏 / 构建）
+├── scripts/            辅助脚本
+├── tools/
+│   ├── device-check.sh 设备准入自查
+│   └── display-check/  投屏分片/重组验证（PC 侧，无依赖；含测试向量生成器）
+├── hal/                radio HAL 路线（未开始）：template-hidl 骨架 + mtk-hidl
+├── transport/          传输 daemon（HAL 路线的 Python 参考实现）
+└── third_party/
+    └── cuttlefish-modem-simulator/   上游 modem 模拟器源码（Apache-2.0，原样引入）
 ```
 
-**每新增一台设备，只需写 `devices/<机型>/` 这一层。** 其余全部复用。
+**应用层路线换设备几乎零成本**：装同一个 APK 即可，不用写任何设备专属代码——手机那台只要有 root 和热点能力，平板那台只要能连 Wi-Fi。
+
+**HAL 路线换设备才需要写 `devices/<机型>/` 这一层**，其余复用。
 
 ---
 
 ## 目标设备
 
+**已跑通的组合**（应用层路线，v0.1.2 真机验证）：
+
 | 角色 | 设备 | 状态 |
 |---|---|---|
-| 平板侧（首台） | 联想小新 Pad TB375FC（MT6897 / HIDL 1.5 / 无基带） | 待适配 |
-| 手机侧（首台） | 红魔 11 Pro+（NX809J / 骁龙 8 Elite / AIDL v4） | 待适配 |
+| 平板侧 | OPPO Pad 6（HA2245SK，无基带，已 root） | ✅ 已跑通，v0.1.2 日常在用 |
+| 手机侧 | 红魔 11 Pro+（NX809J / 骁龙 8 Elite，已 root，提供 SIM 与热点） | ✅ 已跑通，v0.1.2 日常在用 |
+
+**HAL 路线的目标设备**（未开始）：
+
+| 角色 | 设备 | 状态 |
+|---|---|---|
+| 平板侧（首台） | 联想小新 Pad TB375FC（MT6897 / HIDL 1.5 / 无基带） | 未开始 |
+| 手机侧（首台） | 红魔 11 Pro+（NX809J / AIDL v4） | 未开始 |
 
 注意：两端 HAL 形态不同（HIDL vs AIDL）**不影响本项目** —— 两端不走 radio HAL 通信，走自定义协议。
 
@@ -202,7 +256,9 @@ androidshare/
 
 ## 设备准入
 
-一句话：**平板能改 vendor 分区、有 recovery，就能做；不能 root 就不行。**
+**应用层路线（当前）**：手机要能 root（Magisk）——软 AP 与通话音轨都靠它；平板只要能连 Wi-Fi、能装 APK 就行，**不需要改 vendor 分区，也不需要刷任何镜像**。
+
+**HAL 路线（未开始）**：平板要能改 vendor 分区、有 recovery，且能 root。不能 root 就不行。
 
 完整条件与自查脚本见 [docs/03-device-matrix.md](docs/03-device-matrix.md)。
 
@@ -210,7 +266,33 @@ androidshare/
 
 ## 快速开始
 
-当前仓库的实质内容分两块：
+### 一、只想用（装包即用，不用编译）
+
+| 装什么 | 装在哪 |
+|---|---|
+| `androidshare-v0.1.2.apk` | 手机、平板各一份 |
+| `androidshare-nativedial-v0.1.2.apk` | 只装平板（LSPosed 模块） |
+
+前提：手机已 root（Magisk）且能开热点；平板装了 LSPosed（只为自带拨号器/短信那一步，不装也能用本应用自己的界面）。
+
+流程：两端都打开「安卓互联」→ 手机首页发起配对（BLE，20 秒内平板确认）→ 平板接上手机热点 → 三张卡自动变「已连接」，通信共享、网络共享、投屏随即可用。
+
+### 二、自己编译（JDK 17 + Android SDK 35 + Gradle 8.9+）
+
+```bash
+./gradlew :app:home:assembleDebug :lsp:nativedial:assembleDebug
+
+# 产物
+# app/home/build/outputs/apk/debug/home-debug.apk            主壳，两机各一份
+# lsp/nativedial/build/outputs/apk/debug/nativedial-debug.apk  LSPosed 模块
+
+# 协议对拍单测，不需要真机
+./gradlew :core:kotlin:testDebugUnitTest
+```
+
+`core/kotlin/src/test/resources/vectors.json` 里的期望值是 Python 版实跑录下来的，所以这个单测通过 = 两份实现逐字节一致。详见 [docs/09-build.md](docs/09-build.md)。
+
+### 三、HAL 路线（未开始，以下是那条线的准备资产）
 
 **1. 上游可复用代码（已就位，9067 行）**
 
@@ -218,14 +300,13 @@ androidshare/
 
 清点与证据见 [docs/05-opensource-inventory.md](docs/05-opensource-inventory.md)，改造清单见 [docs/06-port-plan.md](docs/06-port-plan.md)。
 
-**2. 自己的活儿**
+**2. 那条线要写的代码**
 
 | 要做 | 在哪 |
 |---|---|
 | 平板侧 171 个 HIDL 方法（35 个真写，136 个壳） | `hal/template-hidl/` + `hal/mtk-hidl/` |
 | 两端传输与配对 | `transport/` |
 | 手机侧宿主 | `phone/app/` |
-| 投屏采集 + 平板解码 + 输入回流 | `phone/app/` + `core/kotlin/` |
 
 ```bash
 # 设备自查（判断目标设备属于哪一档）
@@ -240,21 +321,7 @@ python -m unittest test_assembler -v
 python make_vectors.py
 ```
 
-**3. Android 侧构建（需要 JDK 17 + Android SDK 35 + Gradle 8.9+）**
-
-```bash
-./gradlew :core:kotlin:testDebugUnitTest    # 跑与 Python 的对拍，不需要真机
-./gradlew :core:kotlin:assembleDebug
-
-./gradlew :app:display-demo:installDebug    # 装到平板上看投屏自环出图
-```
-
-`core/kotlin/src/test/resources/vectors.json` 里的期望值是 Python 版实跑录下来的，
-所以这个单测通过 = 两份实现逐字节一致。`app/display-demo` 是投屏的自环演示——
-不需要手机、不需要网络，设备自己编码再自己解码上屏。详见
-[docs/09-build.md](docs/09-build.md) 与 [app/display-demo/README.md](app/display-demo/README.md)。
-
-**4. 手机侧采集 → PC 接收（平板还没适配时的验证路径）**
+**3. 手机侧采集 → PC 接收（平板还没适配时代的验证路径，已被 scrcpy 方案取代）**
 
 ```bash
 # PC：先起接收器，它会报帧率、码率、重组质量
@@ -264,9 +331,7 @@ python tools/display-check/recv.py            # 监听 0.0.0.0:7301
 gradle :phone:app:installDebug
 ```
 
-手机侧走 MediaProjection（普通 APK 就能跑），编码器开 surface 输入，
-分片后经 `CshrLink` 发送。详见 [docs/10-capture.md](docs/10-capture.md)
-与 [phone/app/README.md](phone/app/README.md)。
+现在投屏走 `scrcpy-server`，这条 MediaProjection 自采集的路留着做对照与回退。详见 [docs/10-capture.md](docs/10-capture.md) 与 [phone/app/README.md](phone/app/README.md)。
 
 ---
 
