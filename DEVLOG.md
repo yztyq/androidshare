@@ -866,3 +866,45 @@ F6-B1 平板下行通话没声音、F8 网络共享 root、F3 投屏中途重连
 - 画面跟帧正常：手机按 Home → 手机编码 `0.3→20.2 fps`、平板解码 `0→28.9 fps`；手机静止时两端都是 0 fps 属正常（scrcpy 只在画面变化时编码），**不是卡死**。
 - `dumpsys input`：`DispatchFrozen=false`、`PendingEvent=<none>`、`InboundQueue` 空、焦点 `HomeActivity`。
 - **待验**：关投屏后手机端"正在发送"是否立刻落下（信令顺序修复需再点一次 × 确认）。
+
+---
+
+## 2026-12-30 夜 3 · "点不动"终于拿到系统侧铁证
+
+用户第 N 次回报「平板又卡住了，只能看投屏窗口」，且反复「卡一下/又好了」。这一轮不再猜窗口，直接把 `/data/anr/` 翻出来。
+
+**三次 ANR 全是本应用**
+
+| 文件 | 时间 | Subject |
+| --- | --- | --- |
+| `anr_1217_2026-12-30-13-07-04-221` | 13:07:04 | `Input dispatching timed out (d7cb7c0 …HomeActivity is not responding. Waited 5000ms for FocusEvent(hasFocus=true))` |
+| `anr_2223_2026-12-30-13-09-20-488` | 13:09:20 | `Input dispatching timed out (dc5efe8 …HomeActivity is not responding. Waited 5001ms for MotionEvent(… action=DOWN … pointers=[0: (686.9, 1506.9)]))` |
+| `anr_28416_2026-12-30-15-20-28-825` | 15:20:28 | `Input dispatching timed out (Application does not have a focused window)` |
+
+结论：**主线程真的超过 5 秒没跑消息队列**。13:09 那条是手指按下 5 秒没被取走 —— 这就是「点哪儿都没反应」本身。锁屏会重置输入状态，解锁后消息队列恢复，所以「锁屏解锁就好」。
+
+**同时排除掉的**
+
+- 进程没被冻：`/proc/<pid>/cgroup` 的 `5:freezer:/`（根组）、`dumpsys activity processes` 里 `isFrozen=false isPendingFreeze=false`、`State: S`、47 线程。
+- 输入分发没冻结：`DispatchEnabled=true`、`DispatchFrozen=false`、`PendingEvent=<none>`、`InboundQueue=<empty>`、`FocusRequests … result='OK'`、`mCurrentFocus` 就是本应用 `HomeActivity`。
+- 不是整机内存把我们拖死：本应用 PSS 166M，排在 launcher 780M / system_server 628M / systemui 502M / surfaceflinger 410M 之后。平板 `Mem 11.6G`、`free 242M`、`swap 2220M` 是长期状态。
+- 最近 6 小时（15:20 之后）**没有新 ANR**，说明 20 点后那几次「卡」要么没到 5 秒，要么被用户自己用锁屏化掉了。
+
+**为什么之前抓不到栈**：`kill -3` 拿到的 `trace_04`（21:06）主线程停在 `Looper.pollOnce`、`state=S`，是**空的**。用户报「卡了」到我们抓栈之间它已经自己恢复。人肉抓栈对间歇性卡顿无效。
+
+**新增加固：主线程看门狗**
+
+| 文件 | 改动 | 性质 |
+| --- | --- | --- |
+| `home/diag/MainWatchdog`（新增） | 后台 `as-watchdog` 线程每 800ms 往主线程 post 一个心跳，连续 2 轮（>1.6s）没被吃掉就判定卡住 | 把抓栈搬进进程，不依赖人和时机 |
+| 同上 | 卡住瞬间写 `files/stalls.log`：主线程栈 + 全部 `as-*` 线程栈 + `as.log` 最后 40 行，单次最多 48 帧 | 主线程那一帧的 `at` 就是根因 |
+| 同上 | 抓栈冷却 15 秒 | 一次卡顿会连续触发多轮，不加冷却文件会被刷爆 |
+| `home/ShareApp` | `onCreate` 里 `MainWatchdog.start(filesDir)` | 任何入口进进程都会挂上 |
+
+800ms × 2 的阈值是照「正常一帧 16ms、一次 IPC 也很少过百毫秒」定的，误报会写空栈，代价只是日志多几行；漏报才会让下一次排查重新变成猜。
+
+**真机验收**
+
+- 两端已装（21:27 包），`MainWatchdog` 启动日志 `主线程看门狗已启动，卡住 >1600ms 自动抓栈`。
+- 平板另挂实时 `logcat -b all -f /data/local/tmp/live.txt` 供事后对照。
+- **待验**：下次用户报「卡了」时，`/data/data/com.androidshare/files/stalls.log` 是否真的落了一段栈，以及主线程那一帧卡在哪（若是 `RootShell.execInner` 说明闸门还有漏口；若是 `Binder.transact` 说明是系统侧）。
