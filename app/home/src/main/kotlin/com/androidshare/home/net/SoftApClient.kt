@@ -97,11 +97,16 @@ class SoftApClient : Service() {
             val out = sh("cmd wifi connect-network ${c.ssid} wpa2 ${c.pass}")
             Log.i(TAG, "connect-network ${c.ssid}（场次 ${c.session}）-> $out")
             if (out.contains("already", ignoreCase = true)) continue
-            // 关联 + DHCP + 认证通常 3–10 秒；给 6 秒再问一次，连上了就不再试下一个。
-            if (!sleepQuietly(6000)) return
-            if (isConnectedOn(c.ssid)) {
-                Log.i(TAG, "已接入 ${c.ssid}")
-                return
+            // 关联 + DHCP 通常 1–5 秒。原来是一律盲等 6 秒再看结果：连得上也要白等
+            // 满 6 秒，连不上还得再等下一个候选的 6 秒。改成 300ms 轮询、8 秒封顶，
+            // 连上的那一刻就往下走。
+            val deadline = System.currentTimeMillis() + 8_000
+            while (System.currentTimeMillis() < deadline) {
+                if (isConnectedOn(c.ssid)) {
+                    Log.i(TAG, "已接入 ${c.ssid}")
+                    return
+                }
+                if (!sleepQuietly(300)) return
             }
         }
     }

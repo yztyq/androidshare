@@ -1092,9 +1092,10 @@ class HomeActivity : Activity() {
      * 想解绑哪台，去右列长按那台。
      */
     private fun onPairClick() {
-        // 配对要独占 GATT server 和广播：先让授权待命让位，否则对端写进来的
-        // 配对报文会被"待命"那条链接吃掉，配对永远停在等待。
-        consent.stopServing()
+        // 这里原来先 consent.stopServing()"让位"。现在不必了：配对报文（0x01–0x04）
+        // 和授权报文（0x21–0x23）在 BlePair 里按 type 精确路由，两条通道各占一个槽
+        // （hostLink / consentLink），互不吞噬。而一旦撤了待命，本机在蓝牙上就不可寻址，
+        // 对方那边正发着的建连请求会直接落空——配对和建连本来就没必要互相让路。
         startScan()
     }
 
@@ -1187,6 +1188,14 @@ class HomeActivity : Activity() {
             return
         }
 
+        // 扫之前先把自己也挂上广播。
+        //
+        // 这是"配对可能不成功"最典型的一种：两端都点「配对扫描」就变成两边都在扫、
+        // 没人广播，**物理上互相看不见**（真机实测两端日志都是「扫描结束，发现 0 台」）。
+        // 广播和扫描在同一个 adapter 上可以并存，所以本机既广播又扫描，任一端点
+        // 「配对扫描」都能发现对方，不必先教用户"只能一边点广播"。
+        if (!beaconOn) openHostChannel(quiet = true)
+
         val d = AlertDialog.Builder(this)
             .setTitle("配对扫描")
             .setMessage(getString(R.string.pair_scanning))
@@ -1236,11 +1245,13 @@ class HomeActivity : Activity() {
         // 谁连过去谁就是发起方：链路由它建立，配对请求也由它提出。
         // 这一整段只走蓝牙，不碰 Wi-Fi、不碰热点——配对完成才去开通道。
         ble.openClientChannel(peer.device, { ch ->
+            FileLog.i(TAG, "配对通道已开 → 交给 PairAgent（peer=${peer.name}）")
             post {
                 if (d.isShowing) d.dismiss()
                 pairAsInitiator(ch, peer.name)
             }
         }, { why ->
+            FileLog.w(TAG, "配对通道没开起来：$why")
             post {
                 if (d.isShowing) d.dismiss()
                 toast("连不上「${peer.name}」：$why")
@@ -1274,13 +1285,13 @@ class HomeActivity : Activity() {
      * 这里**不弹任何对话框**：刚开广播时没人连，先弹"配对请求"反而莫名其妙。
      * 真正的对话框等对端把请求写进来、双方算出同一个码之后才开。
      */
-    private fun openHostChannel() {
+    private fun openHostChannel(quiet: Boolean = false) {
         if (beaconOn) return
         ble.openHostChannel({ ch ->
             post {
                 beaconOn = true
                 refresh()
-                toast(getString(R.string.beacon_waiting))
+                if (!quiet) toast(getString(R.string.beacon_waiting))
                 val agent = newAgent() ?: run {
                     try {
                         ch.close()
@@ -1347,11 +1358,13 @@ class HomeActivity : Activity() {
 
     /** 发起方：请求已发出，把码显示出来，等对面确认。 */
     private fun pairAsInitiator(ch: PairChannel, peerNameHint: String) {
+        FileLog.i(TAG, "pairAsInitiator 进入：pairAgent=${pairAgent != null} finishing=$isFinishing")
         // 自己要连过去了，就别再挂着"等别人连进来"的广播，
         // 否则两套通道同时对端说话，界面和密钥都会打架。
         stopHostChannel()
 
         val agent = newAgent() ?: run {
+            FileLog.w(TAG, "pairAsInitiator：新建状态机失败（已有配对在进行），关通道")
             try {
                 ch.close()
             } catch (_: Exception) {
@@ -1501,7 +1514,9 @@ class HomeActivity : Activity() {
         private const val REQ_BT = 1004
 
         /** 扫太久用户会以为卡住；6 秒够走到隔壁房间。 */
-        private const val SCAN_MS = 6000L
+        // 3.5 秒而不是 6 秒：广播方是 LOW_LATENCY 广播（100ms 间隔），第一秒内就该出现。
+        // 真出现不了，多等 2.5 秒也只是把一个空列表递得更晚。
+        private const val SCAN_MS = 3500L
 
         /** 手机侧等对端接进热点、ARP 里出现地址的上限。 */
 

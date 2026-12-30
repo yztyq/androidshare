@@ -12,6 +12,7 @@ import android.bluetooth.BluetoothGattServerCallback
 import android.bluetooth.BluetoothGattService
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
+import android.bluetooth.BluetoothStatusCodes
 import android.bluetooth.le.AdvertiseCallback
 import android.bluetooth.le.AdvertiseData
 import android.bluetooth.le.AdvertiseSettings
@@ -22,6 +23,7 @@ import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
@@ -207,6 +209,11 @@ class BlePair(private val ctx: Context) {
         } catch (_: Exception) {
         }
         server = null
+        // 通道对象一起摘：server 都关了，留着这两条 link 只会让 route() 把包投进
+        // 一个再也不会有人读的队列里（现象是"对方发了、本机毫无反应"）。
+        hostLink = null
+        consentLink = null
+        lastPeer = null
     }
 
     private fun newChar(uuid: UUID): BluetoothGattCharacteristic =
@@ -370,6 +377,20 @@ class BlePair(private val ctx: Context) {
 
         override fun onNotificationSent(device: BluetoothDevice?, status: Int) {
             notifyGate?.countDown()
+        }
+
+        /**
+         * 对端协商上来的 MTU。
+         *
+         * 以前这里没实现，[lastMtu] 永远停在默认 23——于是主机侧回包永远按 20 字节
+         * 一片发。一个 205B 的 HELLO/ACCEPT 要切 11 片、每片等一次 onNotificationSent，
+         * 配对握手光"发"就要好几秒。
+         */
+        override fun onMtuChanged(device: BluetoothDevice?, mtu: Int) {
+            lastMtu = mtu.coerceAtLeast(23)
+            hostLink?.mtu = lastMtu
+            consentLink?.mtu = lastMtu
+            note("MTU 协商 → $mtu")
         }
 
         /**
@@ -643,14 +664,14 @@ class BlePair(private val ctx: Context) {
             onFail("蓝牙广播起不来")
             return
         }
+        var ref: BleLink? = null
         val link = BleLink(
             writer = { bytes -> notifyPeer(bytes) },
-            closer = {
-                hostLink = null
-                // 授权待命也在用这条广播：它还活着就别撤，否则下一次建连要等两秒广告生效
-                if (consentLink == null) stopBeacon()
-            },
+            // 只摘自己这一条。**不撤广播**：广播是两条通道共用的入口，配对通道收尾时
+            // 一撤，授权待命（以及马上要来的第二次建连）就全变成"对端扫不到本机"。
+            closer = { if (hostLink != null && hostLink === ref) hostLink = null },
         )
+        ref = link
         hostLink = link
         onOpen(link)
     }
@@ -666,10 +687,16 @@ class BlePair(private val ctx: Context) {
             onFail("蓝牙广播起不来")
             return
         }
+        var ref: BleLink? = null
         val link = BleLink(
             writer = { bytes -> notifyPeer(bytes) },
-            closer = { hostLink = null },
+            // 这里原来写的是 `hostLink = null`，清的是**配对通道**的槽。
+            // 后果很直接：授权待命每收一次 REQ 就 close 一次通道，一 close 就把
+            // 配对通道摘掉，之后对端发来的配对报文全部落进 "配对通道没开，丢弃"
+            // （真机日志实测就是这个），配对永久停在"正在交换密钥…"。
+            closer = { if (consentLink != null && consentLink === ref) consentLink = null },
         )
+        ref = link
         link.markOpen()
         consentLink = link
         note("授权通道已建 link=${System.identityHashCode(link)} server=${System.identityHashCode(this)}")
@@ -720,7 +747,25 @@ class BlePair(private val ctx: Context) {
             closer = { clientLink = null },
         )
 
+        /**
+         * 通道只放行一次。
+         *
+         * 以前是"descriptor 回调里放行一次 + 800ms 兜底再放行一次"，两处都只看
+         * `link.isOpen`。真机上这两处会各放行一次：第二趟进到 pickPeer 的 onOpen，
+         * 上一趟已经占住了 PairAgent，于是它 `newAgent()` 拿到 null、把刚建好的通道
+         * 直接 close 掉——握手还没发出去通道就没了，10 秒后报"配对通道连接超时"。
+         */
+        val opened = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        fun openOnce(why: String) {
+            if (!opened.compareAndSet(false, true)) return
+            note("client 通道就绪（$why）")
+            link.markOpen()
+            onOpen(link)
+        }
+
         fun fail(why: String) {
+            note("client 通道失败：$why")
             try {
                 link.gatt?.disconnect()
                 link.gatt?.close()
@@ -736,12 +781,18 @@ class BlePair(private val ctx: Context) {
                 when {
                     newState == BluetoothProfile.STATE_CONNECTED -> {
                         link.gatt = g
-                        // 不在这里谈 MTU：有的栈 requestMtu 不回回调，一卡就整条流程停住。
-                        // 配对报文统共几百字节，默认 20 字节一片分着传完全够用。
-                        try {
-                            g?.discoverServices()
+                        // 先把 MTU 谈起来：20 字节一片时，一个 205B 的握手包要切 11 片、
+                        // 每片等一次回调，配对光传输就慢上几秒。517 谈成后一片就够。
+                        // 但有的栈 requestMtu 不回回调，所以下面还有一条 1.2s 的兜底：
+                        // 谁先到谁触发服务发现（ensureDiscover 只放行一次）。
+                        val asked = try {
+                            g?.requestMtu(517) == true
                         } catch (_: Exception) {
+                            false
                         }
+                        note("client 已连接，requestMtu=$asked")
+                        if (!asked) link.ensureDiscover(g)
+                        HANDLER.postDelayed({ link.ensureDiscover(g) }, 1200)
                     }
 
                     newState == BluetoothProfile.STATE_DISCONNECTED -> {
@@ -753,11 +804,9 @@ class BlePair(private val ctx: Context) {
             }
 
             override fun onMtuChanged(g: BluetoothGatt?, mtu: Int, status: Int) {
-                link.mtu = mtu
-                try {
-                    g?.discoverServices()
-                } catch (_: Exception) {
-                }
+                link.mtu = mtu.coerceAtLeast(23)
+                note("client MTU=$mtu status=$status")
+                link.ensureDiscover(g)
             }
 
             override fun onCharacteristicChanged(
@@ -778,6 +827,7 @@ class BlePair(private val ctx: Context) {
 
             @Suppress("DEPRECATION")
             override fun onServicesDiscovered(g: BluetoothGatt?, status: Int) {
+                note("client 服务发现回调 status=$status")
                 val svc = try {
                     g?.getService(BleUuids.SERVICE)
                 } catch (_: Exception) {
@@ -791,26 +841,44 @@ class BlePair(private val ctx: Context) {
                     return
                 }
                 note("client 服务发现 OK，开始订阅 RSP")
-                try {
-                    g?.setCharacteristicNotification(rsp, true)
-                    val cccd = rsp.getDescriptor(BleUuids.CCCD)
-                    if (cccd != null) {
-                        cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                        g?.writeDescriptor(cccd)
-                        // 有的栈写完 descriptor 不回 onDescriptorWrite，不能干等
-                        HANDLER.postDelayed({
-                            if (!link.isOpen) {
-                                link.markOpen()
-                                onOpen(link)
-                            }
-                        }, 2500)
+                // 订阅分三步，每步都落日志：以前整段包在一个 try 里，抛了异常只走一个
+                // 不带日志的 fail()，现场只剩"10 秒后超时"，完全看不出卡在哪一步。
+                val notif = try {
+                    g?.setCharacteristicNotification(rsp, true) == true
+                } catch (e: Exception) {
+                    note("setCharacteristicNotification 异常：${e.javaClass.simpleName} ${e.message}")
+                    false
+                }
+                val cccd = try {
+                    rsp.getDescriptor(BleUuids.CCCD)
+                } catch (_: Exception) {
+                    null
+                }
+                if (cccd == null) {
+                    note("CCCD 缺失，直接放行（本地开启通知=$notif）")
+                    openOnce("无 CCCD")
+                    return
+                }
+                val wrote = try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        // 33 起这个重载返回 BluetoothStatusCodes.SUCCESS(0)，不再是 Boolean
+                        g?.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) ==
+                            BluetoothStatusCodes.SUCCESS
                     } else {
-                        link.markOpen()
-                        onOpen(link)
+                        cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                        g?.writeDescriptor(cccd) == true
                     }
                 } catch (e: Exception) {
-                    fail("订阅通知失败：${e.message}")
+                    note("写 CCCD 异常：${e.javaClass.simpleName} ${e.message}")
+                    false
                 }
+                note("订阅：setNotification=$notif writeCccd=$wrote")
+                if (!wrote && !notif) {
+                    fail("订阅通知失败（写 CCCD 被拒）")
+                    return
+                }
+                // 有的栈写完 descriptor 不回 onDescriptorWrite，不能干等。
+                HANDLER.postDelayed({ openOnce("CCCD 回调兜底 800ms") }, 800)
             }
 
             @Suppress("DEPRECATION")
@@ -820,10 +888,12 @@ class BlePair(private val ctx: Context) {
                 status: Int,
             ) {
                 if (d?.uuid != BleUuids.CCCD) return
-                if (!link.isOpen) {
-                    link.markOpen()
-                    onOpen(link)
+                note("CCCD 写回调 status=$status")
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    fail("订阅通知失败 status=$status")
+                    return
                 }
+                openOnce("CCCD 写回调 status=$status")
             }
         }
 
@@ -836,9 +906,10 @@ class BlePair(private val ctx: Context) {
         }
         clientLink = link
         note("client connectGatt 已发起 dev=${device.address}")
-        // 连上来了但服务/订阅一直不回来，不能干等
+        // 连上来了但服务/订阅一直不回来，不能干等。判据用 opened 而不是 link.isOpen：
+        // 只按 isOpen 判的话，通道已经放行、握手正在跑，这里 10 秒一到照样把它掐断。
         HANDLER.postDelayed({
-            if (!link.isOpen) {
+            if (!opened.get()) {
                 note("client 配对通道连接超时（10s 内没走完服务发现/订阅）")
                 fail("配对通道连接超时")
             }
@@ -866,6 +937,9 @@ class BlePair(private val ctx: Context) {
             var ok = false
             // 栈一次只受理一个 GATT 操作，服务发现/订阅刚结束就写会被挡回来。
             // 挡回来就等一会儿重来，别把这一片直接丢掉。
+            //
+            // 写成功的分支**不能**再 sleep：WRITE_TYPE_NO_RESPONSE 本来就是发完就走，
+            // 每片等 400ms 的结果是 11 片的握手包凭空多花 4.4 秒（配对"慢"的主要来源）。
             for (attempt in 1..5) {
                 val gate = java.util.concurrent.CountDownLatch(1)
                 writeGate = gate
@@ -874,7 +948,8 @@ class BlePair(private val ctx: Context) {
                     req.value = part
                     val sent = g.writeCharacteristic(req)
                     if (sent) {
-                        gate.await(400, java.util.concurrent.TimeUnit.MILLISECONDS)
+                        // 只给 60ms 让栈把这一笔排上队，不追求回调一定回来
+                        gate.await(60, java.util.concurrent.TimeUnit.MILLISECONDS)
                         ok = true
                         break
                     }
@@ -953,6 +1028,18 @@ class BleLink internal constructor(
 
     @Volatile var isOpen: Boolean = false
         private set
+
+    /** 服务发现只发一次：requestMtu 和"MTU 没回调"的兜底都有可能来敲这道门。 */
+    @Volatile private var discoverStarted = false
+
+    fun ensureDiscover(g: BluetoothGatt?) {
+        if (g == null || discoverStarted) return
+        discoverStarted = true
+        try {
+            g.discoverServices()
+        } catch (_: Exception) {
+        }
+    }
 
     fun markOpen() {
         isOpen = true

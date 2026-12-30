@@ -754,3 +754,43 @@ F6-B1 平板下行通话没声音、F8 网络共享 root、F3 投屏中途重连
 - 旋转回竖屏后画面会停一会才恢复：静态画面下编码器不出帧、新解码器要等下一次画面变化才拿到 IDR（现有逻辑靠 KEYFRAME_REQ，但手机静止时无帧可出）。已记为待改进，非本轮 bug。
 
 **装机**：平板 19:0x installed（7,488,764 B 那版 + 本轮 27s 编译版）；手机端未动（仍 13:06 那版，含 scrcpy）。
+
+### 2026-12-30 19:2x 配对/重连流程梳理 + 蓝牙配对五处硬伤修复（部分真机验收）
+
+**用户诉求**：重新梳理配对与再次连接的过程，找出为什么"配对慢、还可能不成功"。
+
+**梳理结论（时序 + 已实测的耗时点）**
+
+| 阶段 | 现状 | 实测/估算 |
+| --- | --- | --- |
+| 配对·发现 | 扫描方 `scan(6000)`，广播方开 beacon | 实测广播方 LOW_LATENCY，首秒就进列表 → 固定 6s 纯等 |
+| 配对·GATT | `openClientChannel` → 连上 → 服务发现 → 订阅 CCCD | 实测 connectGatt→MTU 517→服务发现 **1.5s**（修复后） |
+| 配对·握手 | HELLO/HELLO/CONFIRM/OK 四包 | 修复前按 20B/片 ≈ 11 片 × 每片等 400ms，一个包 >4s |
+| 建连·请示 | `request` → `scanBlocking(5000)` → 每台 `tryOne` 等 60s | 固定 5s 扫描是纯等 |
+| 建连·同意 | 应答方 `awaitApIp(12000)` 才开始回 ACCEPT | 用户点"同意"后最多 12s 无响应 |
+| 建连·接热点 | 平板 `connect-network` 后盲等 6000ms | 连上也要白等满 6s |
+| 重连 | `CshrLink` 退避 1/2/4/8/16/30s ±25% | 首连立即，正常 |
+
+**本轮改掉的东西**
+
+| 文件 | 改动 | 性质 |
+| --- | --- | --- |
+| `ble/BlePair.openConsentHost` | closer 里清的槽从 `hostLink` 改成 `consentLink` | **真 bug**：授权待命每收一次 REQ 就 close 一次通道 → 把配对通道摘掉 → 对端配对报文全部"配对通道没开，丢弃"，配对永久停在"正在交换密钥…"（此前真机日志已见） |
+| `ble/BlePair.openHostChannel` | closer 不再 `stopBeacon()`；只摘自己那一槽 | 配对通道收尾时不再把共用广播撤掉（撤了授权待命和下一次建连都不可寻址） |
+| `ble/BlePair.stopBeacon` | 同时清 `hostLink/consentLink/lastPeer` | 避免 route() 把包投进没人读的死队列 |
+| `ble/BlePair` 客户端 | 连上即 `requestMtu(517)` + 1.2s 兜底服务发现；`onMtuChanged` 走 `ensureDiscover`（只放行一次） | 消除 20B 分片串行；**真机实测 `client MTU=517 status=0`** |
+| `ble/BlePair` 服务端 | 新增 `onMtuChanged` 回写 `lastMtu` | 主机侧回包不再永远按 20B 切 |
+| `ble/BlePair.writePeer` | 写成功后不再 sleep 400ms（只给 60ms 排队），失败才退避 120ms | 配对握手传输从数秒降到毫秒级 |
+| `ble/BlePair.openClientChannel` | `onOpen` 改为 `AtomicBoolean openOnce`，10s 超时判据也改用 opened | **真 bug**：CCCD 回调与 800ms 兜底会各放行一次 → 第二次 `newAgent()` 返回 null 把刚建好的通道 close → 握手还没发就"10s 超时"（本轮真机复现，日志 `CCCD 写回调 status=0` 之后 10s 报超时） |
+| `ble/BlePair` 订阅段落 | `setCharacteristicNotification`/取 CCCD/写 CCCD 分步 try + 全部落日志；CCCD 写回调用 status 判定；`fail()` 也落日志 | 上一版整段一个 try，抛异常只有静默 fail，现场只剩"10s 超时" |
+| `home/ConsentRunner` | `awaitApIp(12000)`→`1500`；两处 `sleep(400)` 删除；重挂待命 500ms→100ms；`scanBlocking(5000)`→`3000` | 点"同意"后不再最多 12s 无响应；建连少等 2s |
+| `home/net/SoftApClient` | `connect-network` 后盲等 6s → 300ms 轮询、8s 封顶 | 连上的那一刻就往下走 |
+| `home/HomeActivity` | 点「配对扫描」时先确保自己在广播（`openHostChannel(quiet)`）；`onPairClick` 不再 `stopServing()`；`SCAN_MS 6000→3500` | 两端都点"配对扫描"不再"两边都在扫、谁都不广播、互不可见"（此前真机两端日志都是"发现 0 台"） |
+
+**真机验收（平板 HA2245SK）**
+
+- `client MTU=517 status=0`、`订阅：setNotification=true writeCccd=true`、`CCCD 写回调 status=0` —— 三项全部走通。
+- 扫描+广播并存可用：实测平板"点配对扫描"自动开广播后，3500ms 内发现手机（`扫描结束，发现 1 台`）。
+- **未完成**：整段四包握手没有在"对端正在广播"的窗口里跑完（手机屏幕休眠后广播被系统压制，连续几次扫描 0 台）；配对码确认本来也需要人点，因此本轮只验到"通道就绪"。
+- 手机端仍是 13:06 那版（签名不一致，`install -r` 报 `INSTALL_FAILED_UPDATE_INCOMPATIBLE`），**主机侧 `onMtuChanged` 与 closer 修复要等手机重装后才生效**。
+

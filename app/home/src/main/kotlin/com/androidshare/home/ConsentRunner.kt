@@ -144,10 +144,6 @@ class ConsentRunner(
                             } catch (_: Exception) {
                             }
                             try {
-                                Thread.sleep(400)
-                            } catch (_: InterruptedException) {
-                            }
-                            try {
                                 link.close()
                             } catch (_: Exception) {
                             }
@@ -167,9 +163,13 @@ class ConsentRunner(
                                         try {
                                             val payload = if (allow) {
                                                 // 热点是点了同意之后才开始起的，此刻地址多半还没
-                                                // 就位。最多等 12 秒把它等出来，连地址一起回过去，
-                                                // 对端拿到就能直接连 7303，不用再去读一次特征。
-                                                val ip = awaitApIp(12_000)
+                                                // 就位。这里只等 1.5 秒：等不到就先回 ACCEPT（不带地址），
+                                                // 让对端立刻拿到"同意"这个结论去接热点，地址由它自己
+                                                // 用 GATT 读特征兜底（resolveIp，最长 12s 轮询）。
+                                                //
+                                                // 原来是死等 12 秒——对一个已经点了"同意"的用户来说，
+                                                // 这 12 秒就是"点了没反应"，是最伤体感的一段。
+                                                val ip = awaitApIp(1_500)
                                                 FileLog.i(TAG, "回 ACCEPT，附热点地址=${ip.ifBlank { "(空)" }}")
                                                 ConsentWire.accept(req.nonce, ip)
                                             } else {
@@ -184,11 +184,8 @@ class ConsentRunner(
                                         } catch (_: Exception) {
                                         }
                                         // 这条通道一问一答就用完了：收掉再开一条继续待命，
-                                        // 不然下一次请求会写到已经断掉的链路上。
-                                        try {
-                                            Thread.sleep(400)
-                                        } catch (_: InterruptedException) {
-                                        }
+                                        // 不然下一次请求会写到已经断掉的链路上。400ms 的等
+                                        // 已经没必要——对端收到应答后自己会断开，重挂是幂等的。
                                         try {
                                             link.close()
                                         } catch (_: Exception) {
@@ -220,7 +217,7 @@ class ConsentRunner(
                 }
                 if (!handed && serving) {
                     try {
-                        Thread.sleep(500)
+                        Thread.sleep(100)
                     } catch (_: InterruptedException) {
                     }
                     serveOnce(onAsk)
@@ -272,7 +269,9 @@ class ConsentRunner(
                     done(onDone, Outcome.NO_PEER)
                     return@Thread
                 }
-                val peers = scanBlocking(5000)
+                // 3 秒足够把"就在旁边的对端"扫出来：BLE 低延迟模式下广播间隔 100ms 级，
+                // 对端在广播时第 1 秒就能进列表。原来固定 5 秒，纯等的那 2 秒就是白等。
+                val peers = scanBlocking(3000)
                 FileLog.i(TAG, "建连请求：扫到 ${peers.size} 台，逐个问")
                 if (peers.isEmpty()) {
                     FileLog.w(TAG, "没扫到任何装了本 App 的设备")
