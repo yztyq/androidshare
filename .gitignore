@@ -13,6 +13,8 @@ obj/
 *.class
 *.jar
 !gradle/wrapper/gradle-wrapper.jar
+# 投屏靠它出画面，必须随 APK 走（v5.2 官方 server，734678 字节，SHA256 24C077CB…E7E56）
+!phone/app/src/main/assets/scrcpy-server.jar
 
 # ── Android / Gradle ──
 .gradle/

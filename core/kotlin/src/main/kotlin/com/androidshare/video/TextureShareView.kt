@@ -44,6 +44,11 @@ class TextureShareView @JvmOverloads constructor(
     private var texWidth = 0
     private var texHeight = 0
 
+    /** 解码统计计数器（只在主线程 pushFrame 里改，不用原子）。 */
+    private var statIn = 0L
+    private var statDrop = 0L
+    private var statOut = 0L
+
     init {
         surfaceTextureListener = this
     }
@@ -59,11 +64,24 @@ class TextureShareView @JvmOverloads constructor(
         keyreq?.let { onKeyframeReq?.invoke(it) }
         if (frame == null) return
 
+        statIn++
         if (frame.isEntry) cachedEntry = frame.nal
 
-        val dec = decoder ?: return
+        val dec = decoder
+        if (dec == null) {
+            // 还没建起解码器（窗口刚摆、SurfaceTexture 还没 available）：这一帧只能丢
+            statDrop++
+            return
+        }
         dec.feed(frame.nal, frame.ptsUs)
+        statOut++
     }
+
+    /**
+     * 解码统计：进 = 完整帧到达，丢 = 没解码器只能扔掉的，出 = 真正喂进解码器送显的。
+     * 三个数差值能区分"网络没送够"和"本地解码/送显跟不上"。
+     */
+    fun decoderStats(): Triple<Long, Long, Long> = Triple(statIn, statDrop, statOut)
 
     // ------------------------------------------------------ 纹理生命周期
 

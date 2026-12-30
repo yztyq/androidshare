@@ -4,7 +4,7 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <!-- 通信共享：全部是普通运行时权限，不需要 root 或平台签名 -->
@@ -24,10 +24,16 @@
     <!-- 这里不再声明 launcher：入口统一归 app/home 的 HomeActivity。
          采集由它透过 ScreenCaptureService 发起。 -->
     <application>
+        <!-- 画面采集走 scrcpy-server（root app_process），不再申请 MediaProjection，
+             所以前台类型从 mediaProjection 改成 specialUse（Android 14+ 需要声明子类型） -->
         <service
             android:name=".ScreenCaptureService"
             android:exported="false"
-            android:foregroundServiceType="mediaProjection" />
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="screen_capture_scrcpy" />
+        </service>
     </application>
 
 </manifest>

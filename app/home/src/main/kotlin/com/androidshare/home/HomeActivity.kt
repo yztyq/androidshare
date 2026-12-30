@@ -7,7 +7,6 @@ import android.content.DialogInterface
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
-import android.media.projection.MediaProjectionManager
 import android.net.VpnService
 import android.os.Bundle
 import android.os.Build
@@ -240,8 +239,8 @@ class HomeActivity : Activity() {
         /**
          * 手机侧：平板点了投屏。
          *
-         * 屏幕采集只能由"拿着这台手机的人"授权，所以这里必须把手机首页带到前台，
-         * 再走正常的 MediaProjection 弹窗。后台起 Activity 受系统限制，
+         * 画面采集走 scrcpy-server（root），不再需要人手点"同意录屏"，但用户要看得到
+         * 状态，所以还是把手机首页带到前台提示一声。后台起 Activity 受系统限制，
          * 起不来也只是"没反应"，不会崩。
          */
         override fun onCastRequest() {
@@ -253,7 +252,7 @@ class HomeActivity : Activity() {
                             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
                     )
                 }
-                toast("平板请求投屏，请同意录屏")
+                toast("平板请求投屏")
                 ui.postDelayed({ if (!AppState.casting) requestCapture() }, 700)
             }
         }
@@ -289,7 +288,7 @@ class HomeActivity : Activity() {
         // 平板请求投屏（CastAgent 拉起的）：直接走录屏授权，不必用户再点一次卡片
         if (intent.getBooleanExtra(EXTRA_CAST_REQ, false)) {
             intent.removeExtra(EXTRA_CAST_REQ)
-            FileLog.i(TAG, "收到投屏请求标记，准备申请录屏授权")
+            FileLog.i(TAG, "收到投屏请求标记，准备开始投屏")
             ui.postDelayed({ if (!AppState.casting) requestCapture() }, 500)
         }
 
@@ -995,10 +994,18 @@ class HomeActivity : Activity() {
     }
 
     private fun goCapture() {
-        FileLog.i(TAG, "弹录屏授权框")
-        val mpm = getSystemService(MediaProjectionManager::class.java)
-        @Suppress("DEPRECATION")
-        startActivityForResult(mpm.createScreenCaptureIntent(), REQ_CAPTURE)
+        FileLog.i(TAG, "起投屏（scrcpy-server），不再申请录屏授权")
+        // 画面采集改走 scrcpy-server（root），不再需要 MediaProjection 授权框：
+        // 点了投屏就直接起服务，"同意录屏"那一步整个消失。
+        val intent = ScreenCaptureService.startIntent(this, settings.host, settings.port)
+        // 投屏和通信共享各跑一条 CSHR 连接，平板侧 [CshrServer] 按连接分别受理，
+        // 谁断了只影响谁。以前为了"平板只能挂一条"把只连不采的链路停掉，结果一开
+        // 投屏通话短信就跟着断——现在不用让位了，两条并行。
+        startService(intent)
+        AppState.casting = true
+        FileLog.i(TAG, "起采集服务 → ${settings.host}:${settings.port}")
+        toast("开始投屏到 ${settings.host}:${settings.port}")
+        Log.i(TAG, "起采集服务 → ${settings.host}:${settings.port}")
     }
 
     @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
@@ -1007,25 +1014,7 @@ class HomeActivity : Activity() {
         if (requestCode == REQ_VPN) {
             if (resultCode == RESULT_OK) startTunnel()
             else toast("没给 VPN 授权，网络共享用不了")
-            return
         }
-        if (requestCode != REQ_CAPTURE) return
-        if (resultCode != RESULT_OK || data == null) {
-            FileLog.w(TAG, "录屏授权被拒/取消 resultCode=$resultCode")
-            toast("已取消投屏授权")
-            return
-        }
-        val intent = ScreenCaptureService.startIntent(
-            this, resultCode, data, settings.host, settings.port,
-        )
-        // 投屏和通信共享各跑一条 CSHR 连接，平板侧 [CshrServer] 按连接分别受理，
-        // 谁断了只影响谁。以前为了"平板只能挂一条"把只连不采的链路停掉，结果一开
-        // 投屏通话短信就跟着断——现在不用让位了，两条并行。
-        startService(intent)
-        AppState.casting = true
-        FileLog.i(TAG, "录屏授权通过，起采集服务 → ${settings.host}:${settings.port}")
-        toast("开始投屏到 ${settings.host}:${settings.port}")
-        Log.i(TAG, "起采集服务 → ${settings.host}:${settings.port}")
     }
 
     private fun startReceiver(ui: Boolean = true) {
@@ -1507,7 +1496,6 @@ class HomeActivity : Activity() {
 
     companion object {
         private const val TAG = "AndroidShareHome"
-        private const val REQ_CAPTURE = 1001
         private const val REQ_PERMS = 1002
         private const val REQ_VPN = 1003
         private const val REQ_BT = 1004

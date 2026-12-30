@@ -15,7 +15,8 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
-import android.util.Log
+// 平板 logcat 读不出来，投屏相关日志统一落盘到 as.log（CshrLog 的 sink 由 HomeActivity 注入）
+import com.androidshare.transport.CshrLog as Log
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -72,6 +73,47 @@ class MirrorService : Service() {
     private var uiWanted = true
 
     private val main = Handler(Looper.getMainLooper())
+
+    /** 解码统计的定时任务：出画面后每 2 秒把这 2 秒的进/丢/出打一行，卡顿时能分清是网络还是解码。 */
+    private var statsTask: Runnable? = null
+
+    private fun startDecodeStats() {
+        if (statsTask != null) return
+        val t = object : Runnable {
+            private var lastIn = 0L
+            private var lastDrop = 0L
+            private var lastOut = 0L
+            private var lastMs = System.currentTimeMillis()
+            override fun run() {
+                val v = view
+                if (v == null) {
+                    statsTask = null
+                    return
+                }
+                val (i, d, o) = v.decoderStats()
+                val now = System.currentTimeMillis()
+                val span = (now - lastMs).coerceAtLeast(1L)
+                Log.i(
+                    TAG,
+                    "解码统计（2s）：进 %d 丢 %d 出 %d → %.1f fps".format(
+                        i - lastIn, d - lastDrop, o - lastOut, (o - lastOut) * 1000.0 / span,
+                    ),
+                )
+                lastIn = i
+                lastDrop = d
+                lastOut = o
+                lastMs = now
+                main.postDelayed(this, 2000)
+            }
+        }
+        statsTask = t
+        main.postDelayed(t, 2000)
+    }
+
+    private fun stopDecodeStats() {
+        statsTask?.let { main.removeCallbacks(it) }
+        statsTask = null
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -714,6 +756,8 @@ class MirrorService : Service() {
                         showWaiting(false)
                         // 真在收画面了，首页「投屏」卡片这时候才该点亮
                         AppState.mirroring = true
+                        // 开始每 2 秒打解码统计（进/丢/出 + 实际送显帧率）
+                        startDecodeStats()
                     }
                 }
 
@@ -774,6 +818,7 @@ class MirrorService : Service() {
 
     private fun stopAll(reason: String) {
         Log.i(TAG, "停止投屏：$reason")
+        stopDecodeStats()
         val wasWatching = AppState.mirroring || AppState.receiving
         hideBubble()
         root?.let { runCatching { wm.removeView(it) } }

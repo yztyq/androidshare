@@ -1,6 +1,5 @@
 package com.androidshare.capture
 
-import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -8,17 +7,12 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.content.pm.ServiceInfo
-import android.hardware.display.DisplayManager
-import android.hardware.display.VirtualDisplay
-import android.media.projection.MediaProjection
-import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.util.DisplayMetrics
-import android.util.Log
+import com.androidshare.transport.CshrLog as Log
 import android.view.WindowManager
 import androidx.core.app.NotificationCompat
 import com.androidshare.auth.Pairing
@@ -29,20 +23,19 @@ import com.androidshare.net.NetTunnel
 import com.androidshare.share.AppState
 import com.androidshare.transport.CshrFrame
 import com.androidshare.transport.CshrLink
+import java.security.SecureRandom
 
 /**
- * 手机侧采集服务：MediaProjection → VirtualDisplay → 编码器 surface → 分片 → 发送。
+ * 手机侧采集服务：scrcpy-server（root）出 H.264 → CshrFrame 分片 → 发送。
  *
- * 整条链只有两处可能卡住调用方，都已经让开：
- *   - `VirtualDisplay` 由系统合成，不占我们的线程
- *   - `CshrLink.send` 只入队，不写 socket
+ * 以前这里是 MediaProjection → VirtualDisplay → 自研 MediaCodec；2026-12-30 起画面采集
+ * 换成 scrcpy-server（见 [ScrcpyCapture]），好处是编码器参数由 scrcpy 的低延迟配置接管。
+ * 通信共享（[PhoneTelephony]）、网络共享（[NetTunnel]）仍然挂在同一条 CshrLink 上，
+ * 与画面无关，保持原样。输入回流优先走 scrcpy 的 control 通道（[ScrcpyInput]），
+ * 控制通道没建起来才退回 [InputInject]。
  *
- * 断线时**不停采集**：编码继续跑，帧直接丢（`send` 返回 false）。重连后对端一定
- * 在等 IDR，会发 KEYFRAME_REQ，我们插一帧就恢复，比停掉再重开省事得多。
- *
- * 注意：这是普通应用形态。最终形态要放进 priv-app + 平台签名（见
- * docs/07-display-share.md §4）。MediaProjection 本身不需要系统权限，所以
- * 先用普通 APK 验证链路，是能跑通的。
+ * 断线时**不停采集**：帧直接丢（`send` 返回 false）。重连后对端一定在等 IDR，会发
+ * KEYFRAME_REQ → [ScrcpyCapture.requestKeyFrame] 发 RESET_VIDEO 让 server 重启编码器立刻出 IDR。
  */
 class ScreenCaptureService : Service() {
 
@@ -50,15 +43,19 @@ class ScreenCaptureService : Service() {
 
     /** 本条连接是否已经向 [AppState] 记过一笔引用，保证加减成对。 */
     @Volatile private var refHeld = false
-    private var encoder: ScreenEncoder? = null
+
+    /** 链路当前是否连着（决定 session 变更后要不要立刻重发 VIDEO_CONFIG）。 */
+    @Volatile private var linkUp = false
+    private var scrcpy: ScrcpyCapture? = null
     private var telephony: PhoneTelephony? = null
     private var netTunnel: NetTunnel? = null
-    private var projection: MediaProjection? = null
-    private var virtualDisplay: VirtualDisplay? = null
-    private var cfg: VideoConfig? = null
+    @Volatile private var cfg: VideoConfig? = null
 
-    /** 平板窗口里的触摸/按键往这台手机的屏幕上落。 */
+    /** 平板窗口里的触摸/按键往这台手机的屏幕上落。scrcpy 控制通道没通时的兜底（su -c input）。 */
     private var inject: InputInject? = null
+
+    /** scrcpy 控制通道的触摸/按键翻译器（主路径，实时、不付 su 启动开销）。 */
+    private val scrcpyInput = ScrcpyInput()
 
     private val main = Handler(Looper.getMainLooper())
 
@@ -71,7 +68,7 @@ class ScreenCaptureService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START -> {
-                if (projection != null) {
+                if (scrcpy != null) {
                     Log.w(TAG, "已在采集中，忽略重复启动")
                 } else {
                     startCapture(intent)
@@ -96,21 +93,9 @@ class ScreenCaptureService : Service() {
     // ------------------------------------------------------------ 启动采集
 
     private fun startCapture(intent: Intent) {
-        val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
-        val data = if (Build.VERSION.SDK_INT >= 33) {
-            intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
-        } else {
-            @Suppress("DEPRECATION")
-            intent.getParcelableExtra(EXTRA_RESULT_DATA)
-        }
         val host = intent.getStringExtra(EXTRA_HOST)
         val port = intent.getIntExtra(EXTRA_PORT, 0)
 
-        if (resultCode != Activity.RESULT_OK || data == null) {
-            Log.e(TAG, "没有 MediaProjection 授权结果")
-            stopSelf()
-            return
-        }
         if (host.isNullOrBlank() || port <= 0) {
             Log.e(TAG, "目标地址无效：$host:$port")
             stopSelf()
@@ -137,58 +122,46 @@ class ScreenCaptureService : Service() {
             psk = Pairing.psk(),
         ).also { it.start() }
 
-        // 2. 编码器 + 输入 surface
-        val enc = ScreenEncoder(config) { ptsUs, seq, nal, _ ->
-            val l = link ?: return@ScreenEncoder
-            for (f in Cshr.splitFrame(ptsUs, seq, nal)) {
-                l.send(CshrFrame.VIDEO_FRAME, f)
-            }
-        }
-        encoder = enc
-        val inputSurface = enc.createInputSurface()
-        enc.start()
-
-        // 3. MediaProjection → VirtualDisplay，把屏幕合成结果直接画进编码器 surface
-        try {
-            val mpm = getSystemService(MediaProjectionManager::class.java)
-            val mp = mpm.getMediaProjection(resultCode, data)
-            projection = mp
-            mp.registerCallback(object : MediaProjection.Callback() {
-                override fun onStop() {
-                    Log.w(TAG, "系统收回了投屏授权")
-                    main.post { stopAll("授权被收回") }
+        // 2. 编码 + 采集：root 起 scrcpy-server，读回来的 H.264 直接走原来的分片发送
+        val scid = SecureRandom().nextInt() and 0x7FFFFFFF
+        val cap = ScrcpyCapture(
+            ctx = this,
+            scid = scid,
+            maxSize = maxOf(config.width, config.height),
+            maxFps = config.fps,
+            bitRate = config.bitrate,
+            iframeIntervalSec = 1,
+            // 直接在本线程发 VIDEO_CONFIG（不入 main 队列）：保证它排在新会话的帧前面
+            onSession = { sw, sh -> onScrcpySession(sw, sh) },
+            onSample = { ptsUs, seq, nal, _ ->
+                val l = link ?: return@ScrcpyCapture
+                for (f in Cshr.splitFrame(ptsUs, seq, nal)) {
+                    l.send(CshrFrame.VIDEO_FRAME, f)
                 }
-            }, main)
-
-            virtualDisplay = mp.createVirtualDisplay(
-                "androidshare",
-                config.width,
-                config.height,
-                dpi,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR or
-                    DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC,
-                inputSurface,
-                null,
-                main,
-            )
-        } catch (e: Exception) {
-            Log.e(TAG, "建立 VirtualDisplay 失败：$e")
-            stopAll("建立显示失败")
-            stopSelf()
-            return
-        }
+            },
+            onError = { msg ->
+                main.post {
+                    Log.e(TAG, "scrcpy 采集失败：$msg")
+                    updateNotification("采集失败：$msg")
+                    stopAll("scrcpy 失败：$msg")
+                    stopSelf()
+                }
+            },
+        )
+        scrcpy = cap
+        cap.start()
 
         updateNotification("正在投屏到 $host:$port")
-        Log.i(TAG, "采集已启动")
+        Log.i(TAG, "采集已启动（scrcpy-server，scid=%08x）".format(scid))
         AppState.casting = true
 
-        // 4. 通信共享与投屏共用同一条链路：投屏只管画面，RIL 信令走同一个 socket
+        // 3. 通信共享与投屏共用同一条链路：投屏只管画面，RIL 信令走同一个 socket
         telephony = PhoneTelephony.get(
             ctx = this,
             sink = { type, payload -> link?.send(type, payload) ?: false },
         ).also { it.start() }
 
-        // 5. 网络共享出口：平板 tun 里每条 TCP 都从这里连出去，仍然复用这一条链路
+        // 4. 网络共享出口：平板 tun 里每条 TCP 都从这里连出去，仍然复用这一条链路
         netTunnel = NetTunnel(
             sender = object : NetTunnel.Sender {
                 override fun sendFrame(type: Int, payload: ByteArray) =
@@ -198,9 +171,23 @@ class ScreenCaptureService : Service() {
         )
     }
 
+    /** scrcpy 会话宽高（首次连接 / 旋转后变化）：更新 VIDEO_CONFIG 让平板按真实编码尺寸建解码器。 */
+    private fun onScrcpySession(sw: Int, sh: Int) {
+        if (sw <= 0 || sh <= 0) return
+        val cur = cfg
+        if (cur != null && cur.width == sw && cur.height == sh) {
+            Log.i(TAG, "scrcpy 会话 ${sw}x$sh（与当前 VIDEO_CONFIG 一致）")
+            return
+        }
+        Log.i(TAG, "scrcpy 会话 ${sw}x$sh → 更新 VIDEO_CONFIG（原 ${cur?.width}x${cur?.height}）")
+        cfg = (cur ?: VideoDecoder.suggestedConfig(sw, sh)).copy(width = sw, height = sh)
+        if (linkUp) sendConfig()
+    }
+
     private val linkListener = object : CshrLink.Listener {
         override fun onConnected() {
-            Log.i(TAG, "链路已连上，发 VIDEO_CONFIG 并要一帧 IDR")
+            Log.i(TAG, "链路已连上，发 VIDEO_CONFIG")
+            linkUp = true
             // 引用计数 +1，且保证一条连接只加一次：投屏和通信共享是两条独立链路，
             // 谁断开只减自己那份，否则一条断了两端界面就一起变未连接。
             if (!refHeld) {
@@ -208,7 +195,6 @@ class ScreenCaptureService : Service() {
                 AppState.attachLink()
             }
             sendConfig()
-            encoder?.requestKeyFrame()
         }
 
         override fun onPeerHello(name: String, caps: Int) {
@@ -218,6 +204,7 @@ class ScreenCaptureService : Service() {
 
         override fun onDisconnected(reason: String) {
             Log.w(TAG, "链路断开：$reason（采集继续，帧先丢）")
+            linkUp = false
             if (refHeld) {
                 refHeld = false
                 AppState.detachLink()
@@ -234,13 +221,9 @@ class ScreenCaptureService : Service() {
                             ((frame.payload[3].toInt() and 0xFF) shl 24)
                     } else -1
                     Log.i(TAG, "对端请求 IDR，requestSeq=$reqSeq")
-                    encoder?.requestKeyFrame()
+                    scrcpy?.requestKeyFrame()
                 }
-                CshrFrame.INPUT -> {
-                    val inj = inject
-                    if (inj == null) Log.w(TAG, "收到输入回流但注入器未就绪")
-                    else inj.onInput(frame.payload)
-                }
+                CshrFrame.INPUT -> dispatchInput(frame.payload)
                 CshrFrame.RIL_REQ -> {
                     val t = telephony
                     if (t == null) Log.w(TAG, "收到 RIL 请求但通信共享未启动")
@@ -253,9 +236,27 @@ class ScreenCaptureService : Service() {
                     else n.onFrame(frame.type, frame.payload)
                 }
                 CshrFrame.HEARTBEAT -> { /* 心跳由 CshrLink 内部回 ACK */ }
-                else -> Log.d(TAG, "收到 ${frame.typeName()} ${frame.payload.size} 字节")
+                else -> Log.i(TAG, "收到 ${frame.typeName()} ${frame.payload.size} 字节")
             }
         }
+    }
+
+    /**
+     * 平板窗口里的触摸/按键：
+     *   - scrcpy 控制通道已建 → INJECT_TOUCH_EVENT / INJECT_KEYCODE，DOWN/MOVE/UP 实时发；
+     *   - 控制通道没通（或会话宽高还没来）→ 退回 [InputInject]（su -c input ...），尽量别断控。
+     */
+    private fun dispatchInput(payload: ByteArray) {
+        val cap = scrcpy
+        if (cap != null && cap.controlReady && cap.sessionWidth > 0 && cap.sessionHeight > 0) {
+            scrcpyInput.handle(cap, payload)
+            return
+        }
+        // 退回兜底前把按下状态清掉：下一串事件从 DOWN 重新开始
+        scrcpyInput.reset()
+        val inj = inject
+        if (inj == null) Log.w(TAG, "收到输入回流但注入器未就绪")
+        else inj.onInput(payload)
     }
 
     private fun sendConfig() {
@@ -283,15 +284,10 @@ class ScreenCaptureService : Service() {
         netTunnel = null
 
         inject = null
+        scrcpyInput.reset()
 
-        virtualDisplay?.release()
-        virtualDisplay = null
-
-        encoder?.stop()
-        encoder = null
-
-        projection?.stop()
-        projection = null
+        scrcpy?.stop()
+        scrcpy = null
 
         val l = link
         link = null
@@ -369,15 +365,9 @@ class ScreenCaptureService : Service() {
     }
 
     private fun startForegroundCompat(n: Notification) {
-        if (Build.VERSION.SDK_INT >= 29) {
-            startForeground(
-                NOTIF_ID,
-                n,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
-            )
-        } else {
-            startForeground(NOTIF_ID, n)
-        }
+        // 不再用 MediaProjection：前台类型改成 specialUse（与 LinkService 等一致），
+        // 不带 type 的 startForeground 在 Android 14+ 上仍然可用（本机已验证）。
+        startForeground(NOTIF_ID, n)
     }
 
     private fun updateNotification(text: String) {
@@ -391,8 +381,6 @@ class ScreenCaptureService : Service() {
         const val ACTION_START = "com.androidshare.capture.START"
         const val ACTION_STOP = "com.androidshare.capture.STOP"
 
-        const val EXTRA_RESULT_CODE = "resultCode"
-        const val EXTRA_RESULT_DATA = "resultData"
         const val EXTRA_HOST = "host"
         const val EXTRA_PORT = "port"
 
@@ -401,14 +389,10 @@ class ScreenCaptureService : Service() {
 
         fun startIntent(
             ctx: Context,
-            resultCode: Int,
-            data: Intent,
             host: String,
             port: Int,
         ): Intent = Intent(ctx, ScreenCaptureService::class.java)
             .setAction(ACTION_START)
-            .putExtra(EXTRA_RESULT_CODE, resultCode)
-            .putExtra(EXTRA_RESULT_DATA, data)
             .putExtra(EXTRA_HOST, host)
             .putExtra(EXTRA_PORT, port)
 

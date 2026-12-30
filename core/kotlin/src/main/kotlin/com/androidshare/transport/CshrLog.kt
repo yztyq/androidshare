@@ -29,6 +29,12 @@ object CshrLog {
         sink?.invoke(tag, "W/$msg")
     }
 
+    /** 细节日志：仍然落盘（真机 logcat 读不出来，只写 Log 就等于没写）。 */
+    fun d(tag: String, msg: String) {
+        Log.d(tag, msg)
+        sink?.invoke(tag, "D/$msg")
+    }
+
     fun e(tag: String, msg: String, t: Throwable? = null) {
         Log.e(tag, msg, t)
         val tail = t?.let { " | ${it.javaClass.simpleName}: ${it.message}" } ?: ""
