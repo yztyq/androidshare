@@ -124,8 +124,14 @@ class ScrcpyCapture(
     fun sendTouch(action: Int, pointerId: Long, x: Int, y: Int, pressure: Float): Boolean {
         val sw = sessionWidth
         val sh = sessionHeight
-        if (sw <= 0 || sh <= 0) return false
-        return sendControl(
+        if (sw <= 0 || sh <= 0) {
+            // MOVE 每帧都有，只记按下/抬起，免得刷屏
+            if (action != ScrcpyControl.ACTION_MOVE) {
+                Log.w(TAG, "触摸注入缺会话尺寸（${sw}x$sh），本帧丢弃 action=$action")
+            }
+            return false
+        }
+        val ok = sendControl(
             ScrcpyControl.touch(
                 action = action,
                 pointerId = pointerId,
@@ -136,6 +142,10 @@ class ScrcpyCapture(
                 pressure = pressure,
             ),
         )
+        if (!ok && action != ScrcpyControl.ACTION_MOVE) {
+            Log.w(TAG, "触摸注入没发出去 action=$action（控制通道${if (controlOut != null) "在" else "已没了"}）")
+        }
+        return ok
     }
 
     /** 发一次按键（DOWN + UP）。keyCode 用 AOSP KeyEvent 编号。 */

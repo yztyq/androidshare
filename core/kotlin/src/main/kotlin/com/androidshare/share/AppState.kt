@@ -26,6 +26,19 @@ object AppState {
      */
     @Volatile var apUp = false
 
+    /**
+     * 平板侧是否**正挂在本次对接的那个热点上**。
+     *
+     * 这是"连接"的唯一判据（用户 2026-12-30 定的口径）：平板没连上这次的热点就是断开了，
+     * 反过来只要还挂在这个 SSID 上，7303 通道断没断、投屏开没开都不算断开 —— 通道断了
+     * 只是重连，不该把界面刷成"未连接"。
+     *
+     * 与 [connected] 的区别：[connected] 是"链路层通了"（任何一条链路在线），
+     * 这里问的是"承载网够不够格"。热点被关掉时它会跟着变 false，而且只由
+     * [com.androidshare.home.net.SoftApClient] 的看护循环写。
+     */
+    @Volatile var apJoined = false
+
     /** 对端名字，来自 HELLO。 */
     @Volatile var peerName = ""
 
@@ -146,5 +159,6 @@ object AppState {
         mirroring = false
         netSharing = false
         apUp = false
+        apJoined = false
     }
 }

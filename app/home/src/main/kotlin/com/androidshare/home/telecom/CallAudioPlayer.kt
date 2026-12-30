@@ -57,8 +57,23 @@ object CallAudioPlayer {
         }
         runCatching { t.play() }
         track = t
-        // 不放免提的话 USAGE_VOICE_COMMUNICATION 默认走听筒，桌上根本听不清
-        runCatching { appCtx?.getSystemService(AudioManager::class.java)?.isSpeakerphoneOn = true }
+        // 只设免提不够：mode 还在 NORMAL 时，USAGE_VOICE_COMMUNICATION 会被路由到听筒，
+        // 平板（OPPO Pad 6）没有听筒，等于静音输出 —— 2026-12-30 现场就是"两端都像没声"。
+        // 先切进通话模式再开免提，声音才会落到扬声器上。
+        val am = runCatching { appCtx?.getSystemService(AudioManager::class.java) }.getOrNull()
+        if (am != null) {
+            runCatching { am.mode = AudioManager.MODE_IN_COMMUNICATION }
+            runCatching { am.isSpeakerphoneOn = true }
+            runCatching { am.isMicrophoneMute = false }
+            // STREAM_VOICE_CALL 被压到 0 时扬声器照样没声，拉回一半再播
+            runCatching {
+                val max = am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)
+                if (am.getStreamVolume(AudioManager.STREAM_VOICE_CALL) <= 0) {
+                    am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, maxOf(1, max / 2), 0)
+                }
+            }
+            Log.i(TAG, "已切通话模式并开免提：mode=${am.mode} spk=${am.isSpeakerphoneOn}")
+        }
         Log.i(TAG, "通话音频播放已启动")
     }
 
@@ -75,6 +90,12 @@ object CallAudioPlayer {
         runCatching { t.pause() }
         runCatching { t.flush() }
         runCatching { t.release() }
+        // 退出通话模式，否则平板上所有媒体声音都会被按通话音量/扬声器路由处理
+        val am = runCatching { appCtx?.getSystemService(AudioManager::class.java) }.getOrNull()
+        if (am != null) {
+            runCatching { am.isSpeakerphoneOn = false }
+            runCatching { am.mode = AudioManager.MODE_NORMAL }
+        }
         Log.i(TAG, "通话音频播放已停止")
     }
 }
