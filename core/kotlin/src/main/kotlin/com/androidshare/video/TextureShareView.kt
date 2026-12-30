@@ -1,6 +1,7 @@
 package com.androidshare.video
 
 import android.content.Context
+import android.graphics.Matrix
 import android.graphics.SurfaceTexture
 import android.util.AttributeSet
 import android.view.KeyEvent
@@ -110,7 +111,49 @@ class TextureShareView @JvmOverloads constructor(
         return true
     }
 
-    override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+    override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
+        // Buffer 尺寸与 View 尺寸一变就重算一次等比变换（有缓存，不变时直接返回）
+        applyAspect()
+    }
+
+    /**
+     * 画面等比（防拉伸保险）。
+     *
+     * TextureView 默认会把 buffer **铺满整个 View**，窗口尺寸与视频比例有任何差
+     * （取整、旋转瞬间的旧尺寸）都会被拉变形。这里按最小缩放比算出一个中心缩放
+     * 系数 kx/ky：比例一致时 kx≈ky≈1（等价 identity，不动画面），
+     * 不一致时把画面等比缩到中间、四周留空，绝不拉长压扁。
+     */
+    private var lastBufW = 0
+    private var lastBufH = 0
+    private var lastViewW = 0
+    private var lastViewH = 0
+
+    private fun applyAspect() {
+        // 视频实际像素取协商好的编码尺寸（config 随手机会话尺寸更新）
+        val cfg = config ?: return
+        val bw = cfg.width.toFloat()
+        val bh = cfg.height.toFloat()
+        val vw = width.toFloat()
+        val vh = height.toFloat()
+        if (bw <= 0f || bh <= 0f || vw <= 0f || vh <= 0f) return
+        val iw = bw.toInt()
+        val ih = bh.toInt()
+        val ivw = vw.toInt()
+        val ivh = vh.toInt()
+        if (iw == lastBufW && ih == lastBufH && ivw == lastViewW && ivh == lastViewH) return
+        lastBufW = iw
+        lastBufH = ih
+        lastViewW = ivw
+        lastViewH = ivh
+
+        val s = minOf(vw / bw, vh / bh)          // 显示时每个视频像素占几个 View 像素
+        val kx = (bw * s) / vw                    // 相对"铺满"要多缩多少
+        val ky = (bh * s) / vh
+        val m = Matrix()
+        m.setScale(kx, ky, vw / 2f, vh / 2f)      // 以 View 中心为锚点缩放
+        setTransform(m)
+    }
 
     private fun rebuildDecoder() {
         val cfg = config ?: return

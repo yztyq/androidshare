@@ -175,7 +175,7 @@ class MirrorService : Service() {
         return n.ifBlank { "安卓互联" }
     }
 
-    /** 窗口里几块的尺寸，一次算清楚给 buildPanel 和 fitToAspect 共用。 */
+    /** 画面区尺寸，一次算清楚给 buildPanel 和 fitToAspect 共用。 */
     private class PanelDims(
         val bodyW: Int,
         val bodyH: Int,
@@ -188,29 +188,49 @@ class MirrorService : Service() {
     }
 
     /**
-     * 画面按手机真实分辨率摆：
-     * 竖着的长边（高度）如果比平板放得下的高度小，就按手机像素 1:1 显示；
-     * 放不下就缩到上限，宽度跟着同比例缩，绝不拉伸。
+     * 画面区尺寸：**严格等于手机画面的宽高比**，任何一边都不许拉伸。
+     *
+     * 规则（用户 2026-12-30 明确要求）：
+     *   - 手机竖屏（高是长边）：画面高度取 min(手机画面高度, 平板放得下的高度)，
+     *     宽度按同比例算出来；高度没超出平板就按手机画面原像素 1:1，超出就整体等比缩小。
+     *   - 手机横屏（宽是长边）：同样，宽度取 min(手机画面宽度, 放得下的宽度)，高度等比。
+     *   - 上限 = 屏幕可用区（已扣状态栏、导航栏）再各留 8dp，减掉标题栏与底部按键条，
+     *     保证**整窗**（外壳）完整落在平板屏幕里，不会出现画面比平板还大、按键被裁掉。
      */
     private fun panelDims(srcW: Int, srcH: Int): PanelDims {
         val d = resources.displayMetrics.density
         val pad = (2 * d).toInt()
         val titleH = (32 * d).toInt()
         val keyH = (38 * d).toInt()
+        val reserve = (8 * d).toInt()
         val (uw, uh) = usableSize()
-        // 再留 6dp 余量：系统栏高度是估的，贴到像素边上的话底边按键会被裁掉
-        val maxBodyH = (uh - titleH - keyH - (6 * d).toInt()).coerceAtLeast((240 * d).toInt())
-        val maxBodyW = (uw - pad * 2).coerceAtLeast((120 * d).toInt())
 
-        var bodyH = minOf(srcH, maxBodyH)
-        var bodyW = (bodyH.toFloat() * srcW / srcH).toInt()
+        val maxBodyH = ((uh - reserve * 2 - titleH - keyH)).coerceAtLeast((200 * d).toInt())
+        val maxBodyW = ((uw - reserve * 2 - pad * 2)).coerceAtLeast((120 * d).toInt())
+
+        var bodyW: Int
+        var bodyH: Int
+        if (srcH >= srcW) {
+            // 竖屏：先定高，宽跟着比例
+            bodyH = minOf(srcH, maxBodyH)
+            bodyW = Math.round(bodyH.toFloat() * srcW / srcH)
+        } else {
+            // 横屏：先定宽，高跟着比例
+            bodyW = minOf(srcW, maxBodyW)
+            bodyH = Math.round(bodyW.toFloat() * srcH / srcW)
+        }
+        // 另一边万一还是越界（极端比例：超宽/超长的手机），按严的那一边再缩一次，比例不动
         if (bodyW > maxBodyW) {
             bodyW = maxBodyW
-            bodyH = (bodyW.toFloat() * srcH / srcW).toInt()
+            bodyH = Math.round(bodyW.toFloat() * srcH / srcW)
+        }
+        if (bodyH > maxBodyH) {
+            bodyH = maxBodyH
+            bodyW = Math.round(bodyH.toFloat() * srcW / srcH)
         }
         return PanelDims(
-            bodyW = bodyW.coerceAtLeast((120 * d).toInt()),
-            bodyH = bodyH.coerceAtLeast((200 * d).toInt()),
+            bodyW = bodyW.coerceAtLeast(1),
+            bodyH = bodyH.coerceAtLeast(1),
             titleH = titleH,
             keyH = keyH,
             pad = pad,
@@ -389,6 +409,7 @@ class MirrorService : Service() {
         val (uw, uh) = usableSize()
         val winW = bodyW + pad * 2
         val winH = titleH + bodyH + keyH
+        val reserve = (8 * density).toInt()
         val lp = WindowManager.LayoutParams(
             winW,
             winH,
@@ -401,8 +422,10 @@ class MirrorService : Service() {
             gravity = Gravity.TOP or Gravity.START
             // 默认贴右上角：像 OPPO 那样不压住页面标题，也不挡左边的主卡片
             x = panelParams?.x ?: (uw - winW - (16 * density).toInt())
+            // 竖直方向默认居中：手机竖屏时窗口几乎占满平板高度，贴 72dp 会顶到状态栏、
+            // 底边又被导航条吃掉；居中就能保证整窗完整可见
             y = panelParams?.y
-                ?: (72 * density).toInt().coerceAtMost((uh - winH).coerceAtLeast(0))
+                ?: ((uh - winH) / 2).coerceIn(reserve, (uh - winH - reserve).coerceAtLeast(reserve))
         }
         // 整条标题栏和底部按键条都能拖；圆钮和三个键自己吃点击，空白处才拖
         dragBy(titleBar, lp, shell)
@@ -509,10 +532,12 @@ class MirrorService : Service() {
                     // 拖出屏幕就回不来；坐标原点是状态栏下方那块内容区，所以边界要用可用窗口尺寸，
                     // 不能用 displayMetrics（它含状态栏和导航条，会把窗口算到屏幕外面去）
                     val (uw, uh) = usableSize()
+                    val r = (8 * resources.displayMetrics.density).toInt()
                     val nx = startX + (e.rawX - downRawX).toInt()
                     val ny = startY + (e.rawY - downRawY).toInt()
                     lp.x = nx.coerceIn(-(lp.width / 4), uw - lp.width / 4)
-                    lp.y = ny.coerceIn(0, (uh - lp.height).coerceAtLeast(0))
+                    // 竖直方向始终让整窗留在屏幕里：上面不越 8dp，下面不压导航条
+                    lp.y = ny.coerceIn(r, (uh - lp.height - r).coerceAtLeast(r))
                     runCatching { wm.updateViewLayout(win, lp) }
                     true
                 }
@@ -540,8 +565,9 @@ class MirrorService : Service() {
 
         // 重算后原来贴右边/贴底的坐标可能越界，拉回可用区
         val (uw, uh) = usableSize()
+        val r = (8 * resources.displayMetrics.density).toInt()
         lp.x = lp.x.coerceIn(-(lp.width / 4), (uw - lp.width).coerceAtLeast(0))
-        lp.y = lp.y.coerceIn(0, (uh - lp.height).coerceAtLeast(0))
+        lp.y = lp.y.coerceIn(r, (uh - lp.height - r).coerceAtLeast(r))
 
         runCatching { wm.updateViewLayout(shell, lp) }
         box.layoutParams = LinearLayout.LayoutParams(dims.bodyW, dims.bodyH).apply {
