@@ -13,11 +13,11 @@
 
 | 项 | 值 |
 |---|---|
-| 源码树 | `H:\ai\AI\androidshare`（唯一可编译树） |
-| 构建 | `Set-Location H:\ai\AI\androidshare; $env:GRADLE_USER_HOME='H:\Android\gradle-home'; & "H:\Android\gradle-8.11.1\bin\gradle.bat" :app:home:assembleDebug --console=plain --offline` |
+| 源码树 | `F:\YX\AI\androidshare`（2026-12-30 换机后唯一可编译树；旧机 `H:\ai\AI\androidshare` 已不存在） |
+| 构建 | `Set-Location F:\YX\AI\androidshare; $env:JAVA_HOME='D:\AndroidTool\jdk\jdk-17.0.21.1+2'; $env:GRADLE_USER_HOME='D:\AndroidTool\gradle-home'; $env:ANDROID_HOME='D:\AndroidTool\sdk'; .\gradlew.bat :app:home:assembleDebug --console=plain --offline` |
 | 产物 | `app\home\build\outputs\apk\debug\home-debug.apk` |
-| adb | `H:\Android\Sdk\platform-tools\adb.exe` |
-| JDK / SDK | `H:\Android\jdk`（17.0.21.1）/ `H:\Android\Sdk` |
+| adb | `F:\YX\AI\platform-tools\adb.exe`（PATH 里没有 adb） |
+| JDK / SDK | `D:\AndroidTool\jdk\jdk-17.0.21.1+2` / `D:\AndroidTool\sdk`（platforms android-35，build-tools 34/35） |
 | 平板 | `<平板序列号>`（TB375FC / Pad_6 / ColorOS / SDK37 / MT8792 / 2944×1840 rotation=1） |
 | 手机 | `<手机序列号>`（NX809J / RedMagicOS 11.5.16 / Android16 / SM8850 / 1216×2688） |
 | 手机 su | 绝对路径 `/debug_ramdisk/su`（PATH 里的 su 常不可用） |
@@ -685,3 +685,47 @@ F6-B1 平板下行通话没声音、F8 网络共享 root、F3 投屏中途重连
 - 短信会话：附件 `[801..903]` / 输入框 `[903..2641]` / ALsim `[2650..2799]` / 发送键 `[2825..2910]`，同一排、同高 85px。
 
 待验收：短信端到端发送需要两端链路在线，当前平板在 `192.168.249.254` 网段、连不上手机 `10.85.9.109:7303`，日志里「第 12 次重连」，所以本轮只验到按钮与取号逻辑，没有真发出去。
+
+### 2026-12-30 18:4x 投屏改走 scrcpy-server（换机后从平板包恢复 + 重新编译验收）
+
+**背景**：投屏在旧机（`H:\ai\AI\androidshare`）已经换成 scrcpy-server 方案并装到平板验证过，
+但那三个提交（`c9b544f` / `68fa3b8` / `9e4e463`）推送时 token 失效，远端从来没有。
+换电脑后新机 `F:\YX\AI\androidshare` 只有远端 `eba6c8b`——**没有一行 scrcpy 代码**，
+所以按平板已装的 `base.apk`（7,812,828 B / md5 `699567f0…` / 12-30 08:28 装的）反向恢复。
+
+**怎么恢复的（可复现）**
+
+1. `git fetch` 后 `git merge --ff-only origin/master` 快进到 `eba6c8b`（换机前的未提交改动已 `stash -u` 存着）。
+2. 平板 `su -c cp` 出 `base.apk` → `adb pull`，`unzip` 拿 `assets/scrcpy-server.jar`
+   （734,678 B / SHA256 `24C077CB…7E56`，与旧机记录一致，是官方 v5.2，可逐字节还原）。
+3. 解出 13 个 dex，按类名/UTF-8 字符串确认平板包里是 `ScrcpyCapture`/`ScrcpyControl`/`ScrcpyInput`
+   以及「控制通道」「RESET_VIDEO」「帧统计」「解码统计」「自动重启」——确认平板跑的就是 `9e4e463` 那版。
+4. Kotlin 源码不可反编译复用，按已知协议与类职责重写，并把 jar 放回 `phone/app/src/main/assets/`、
+   `.gitignore` 加 `!phone/app/src/main/assets/scrcpy-server.jar` 例外。
+
+**改了什么**
+
+| 位置 | 内容 |
+| --- | --- |
+| `phone/.../ScrcpyCapture.kt` | 释放 jar（大小一致跳过）→ 一次 su 里 `stat -c %s` 比对后 cp；abstract socket `scrcpy_<scid>` 方式A（App 监听、server 反连）不成改方式B（server 监听、App 连）；H.264 流解析（session/media、config/key、pts）；失败退避重启（≤6 次，800ms×n ≤3s）；每 2 秒打真实出帧率/码率 |
+| `phone/.../ScrcpyControl.kt` | 大端控制消息：`INJECT_TOUCH_EVENT`(2) / `INJECT_KEYCODE`(0) / `RESET_VIDEO`(17) |
+| `phone/.../ScrcpyInput.kt` | 平板回流事件 → scrcpy 触摸/按键（DOWN/MOVE/UP 实时发，不再"抬手后回放"） |
+| `phone/.../ScreenCaptureService.kt` | 去掉 MediaProjection/VirtualDisplay/自研 MediaCodec 采集，改起 `ScrcpyCapture`；`KEYFRAME_REQ` → `requestKeyFrame()`（发 RESET_VIDEO，节流 800ms）；`INPUT` → 控制通道，没通退回 `InputInject` |
+| `phone/AndroidManifest.xml` | `FOREGROUND_SERVICE_MEDIA_PROJECTION` → `FOREGROUND_SERVICE_SPECIAL_USE`；service `foregroundServiceType="specialUse"` + `PROPERTY_SPECIAL_USE_FGS_SUBTYPE=screen_capture_scrcpy` |
+| `app/home/HomeActivity.kt` | 点投屏不再弹录屏授权，直接起服务（删 `REQ_CAPTURE` 分支与 `MediaProjectionManager`） |
+| `app/display-recv/MirrorService.kt` | 日志改走 `CshrLog` 落 as.log；出画面后每 2 秒打「解码统计（2s）：进/丢/出 → fps」 |
+| `core/.../TextureShareView.kt` | 加 `decoderStats()`（进=完整帧到达，丢=没解码器，出=真喂进解码器） |
+| `core/.../CshrLog.kt` | 加 `d()`（细节日志也落盘，真机 logcat 读不出来） |
+
+**本轮实测**
+
+- `gradlew :app:home:assembleDebug --offline` 成功（3m38s），产物 7,372,516 B（18:35:31）。
+- 平板 `HA2245SK` `install -r` 成功，`base.apk` 时间 18:35:49、大小一致；起 `HomeActivity` 无 FATAL。
+- 已提交并推送：`b00afa0`（`eba6c8b..b00afa0 master -> master`），远端 master 现在与平板运行版同级。
+
+**未验证（要接手机才能验）**
+
+- 手机端采集/控制整条链路本轮没上机（`<手机序列号>` 不在 adb 列表，USB 未接）。
+  恢复出来的 scrcpy 代码是**按协议重写**的，不是原文件字节级还原：`ScrcpyCapture` 的建链/解析/重启
+  逻辑比旧机版本更要"新写"，首次上机必须重点验：能不能出画面、拖动是否跟手、旋转后是否自动出新 IDR。
+- 平板侧旧的 6,670,147 B 包（12-29 14:06，MediaProjection 版）已不在本机产物目录。
