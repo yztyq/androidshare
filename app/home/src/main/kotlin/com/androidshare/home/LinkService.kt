@@ -170,13 +170,16 @@ class LinkService : Service() {
                     startLink(h, port)
                     return@Thread
                 }
-                val stepMs = if (waited < 180) 1000L else 60_000L
+                // 3 秒而不是 1 秒：每读一次 SSID 都是一条 root 命令，而这段时间
+                // SoftApClient 的看护循环正在 connect-network，两边抢的是同一把会话锁。
+                // 1 秒一次等于把看护线程按在地上摩擦 —— 主线程想插一条就会被拖住。
+                val stepMs = if (waited < 60) 3_000L else 60_000L
                 try {
                     Thread.sleep(stepMs)
                 } catch (_: InterruptedException) {
                     return@Thread
                 }
-                if (waited < 180) waited++
+                if (waited < 60) waited++
             }
         }, "as-wait-host").apply { isDaemon = true; start() }
     }

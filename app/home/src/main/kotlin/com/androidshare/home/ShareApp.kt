@@ -3,6 +3,7 @@ package com.androidshare.home
 import android.app.Application
 import com.androidshare.auth.Pairing
 import com.androidshare.home.cast.CastAgent
+import com.androidshare.home.diag.MainWatchdog
 import com.androidshare.home.telecom.PhoneAccounts
 import com.androidshare.pair.PairStore
 
@@ -51,5 +52,9 @@ class ShareApp : Application() {
         // 投屏控制帧的响应者必须常驻：首页不在栈里时也要能被叫醒。
         // 以前它挂在 HomeActivity 上，用户一退出首页，「平板点投屏」就变成无人处理。
         CastAgent.init(this)
+
+        // 主线程看门狗：这台平板上「点不动、锁屏解锁才好」是主线程真的超过 5 秒没跑消息，
+        // 但用户报上来时往往已经自己恢复，抓不到现场。放到进程里自己抓，卡住就落栈。
+        MainWatchdog.start(filesDir)
     }
 }

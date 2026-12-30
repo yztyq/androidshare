@@ -92,6 +92,14 @@ class HomeActivity : Activity() {
     /** 在后台收到的建连请求：回到前台再弹，避免"对方在问、这台界面没反应"。 */
     private var pendingAsk: ConsentRunner.Ask? = null
 
+    /**
+     * 当前挂在 Activity 布局上的建连确认遮罩。
+     *
+     * 不用 `android.app.Dialog`：独立窗口在 ColorOS 17（OPPO Pad 6）上收不到真实手指触摸，
+     * 而 `adb input tap` 注入同一坐标却能生效 —— 见 [showConsentAsk] 里的记录。
+     */
+    private var consentMask: android.view.View? = null
+
     /** 界面是否在前台可见（纯 framework Activity，没有 androidx lifecycle 可用）。 */
     @Volatile private var resumed = false
 
@@ -448,8 +456,27 @@ class HomeActivity : Activity() {
         }
     }
 
+    /**
+     * “连上了没有”的统一口径（用户 2026-12-30 定）。
+     *
+     * 平板 = 还挂在那次对接的热点上（[AppState.apJoined]），7303 断没断、投屏开没开都不算断开；
+     * 手机 = 链路真的通了（它是热点宿主，没有“接入”这回事）。
+     *
+     * 全界面必须都走这一个函数：以前顶部副标题按这个口径、右上角设备列表却直接用
+     * `AppState.connected`，于是 7303 抖一下重连的十几秒里，顶部写“已连接”、列表写
+     * “未连接”，同屏两个答案。
+     */
+    private fun linkOn(): Boolean =
+        if (settings.isSender) AppState.connected
+        else (AppState.apJoined || AppState.connected)
+
     private fun refresh() {
-        val on = AppState.connected
+        // "连上了没有"的口径（用户 2026-12-30 定）：
+        //   平板 = 还挂在那次对接的热点上（ApState.apJoined），7303 断不断、投屏开不开都不算断开；
+        //   手机 = 链路真的通了（它是热点宿主，没有"接入"这回事）。
+        // 以前一律看 AppState.connected，结果平板只是丢了 7303 通道（正在重连），
+        // 界面就刷成"未连接"，用户以为整条连接没了。
+        val on = linkOn()
 
         // 点了投屏但对端地址还没学到（首次配对后热点刚起）：地址一出来就自己开始，
         // 不再让用户"等一会儿再点一次"——那看起来就像点了没反应。
@@ -593,7 +620,7 @@ class HomeActivity : Activity() {
 
         // 内容没变就什么都不做，免得每秒重建把手上的点击打断
         val sig = buildString {
-            append(if (AppState.connected) "1" else "0").append('|').append(activeId)
+            append(if (linkOn()) "1" else "0").append('|').append(activeId)
             list.forEach {
                 append(';').append(it.peerId).append(',').append(it.peerName)
                     .append(',').append(it.pairedAt)
@@ -611,8 +638,9 @@ class HomeActivity : Activity() {
 
         list.forEach { d ->
             val row = layoutInflater.inflate(R.layout.item_peer_device, box, false)
-            // 绿点只在"这就是活动设备，且链路确实通了"时亮；断开后立刻回红
-            val linked = AppState.connected && d.peerId == activeId
+            // 绿点只在"这就是活动设备，且整条连接确实在"时亮；断开后立刻回红。
+            // 判据和顶部副标题同一个（linkOn），否则 7303 抖动时两处会打架。
+            val linked = linkOn() && d.peerId == activeId
             row.findViewById<View>(R.id.dot)
                 .setBackgroundResource(if (linked) R.drawable.dot_online else R.drawable.dot_offline)
             row.findViewById<TextView>(R.id.name).text = d.peerName.ifBlank { "对端设备" }
@@ -700,7 +728,10 @@ class HomeActivity : Activity() {
 
                 ConsentRunner.Outcome.REJECTED -> {
                     toast("「$who」拒绝了本次连接请求")
-                    AppState.connected = false
+                    // 不要在这里写 AppState.connected = false：被拒绝的是"这一次请求"，
+                    // 跟已经存在的链路没有关系。直写会把另一条活着的链路（投屏/通信共享）
+                    // 一起判死，界面就无端跳成"未连接"。
+                    FileLog.w("AndroidShareHome", "对端拒绝本次请求，链路状态保持不动")
                 }
 
                 ConsentRunner.Outcome.NO_PEER ->
@@ -791,38 +822,65 @@ class HomeActivity : Activity() {
             },
         )
         box.addView(row)
-        val dlg = android.app.Dialog(this).apply {
-            setContentView(box)
-            setCancelable(false)
+        // 挂在 Activity 自己的布局上，不再新开独立窗口。
+        //
+        // 2026-12-30 复核：同一个「同意」按钮，`adb shell input tap` 注入能立刻生效
+        // （日志当场出现"回 ACCEPT"），手指点却毫无反应 —— 逻辑、坐标、监听器都对，
+        // 卡在"独立窗口收不收得到真实触摸"这一层。国产 ROM 会按窗口层级挡触摸，
+        // 而注入事件直接投给目标窗口，所以从注入看一切正常，最容易误判。
+        // 现在遮罩是 HomeActivity 内容区的一个普通子 View，跟"建立连接"按钮同一条
+        // 事件路径，不再有第二层窗口。
+        val host = findViewById<android.view.ViewGroup>(android.R.id.content)
+        val mask = android.widget.FrameLayout(this).apply {
+            setBackgroundColor(0x66000000)
+            isClickable = true
+            isFocusable = true
+        }
+        mask.addView(
+            box,
+            android.widget.FrameLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+                android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+                android.view.Gravity.CENTER,
+            ),
+        )
+        // 上一次的框还挂着（对端重发请求）就先摘掉，别叠成一摞
+        consentMask?.let { old -> runCatching { host.removeView(old) } }
+        host.addView(
+            mask,
+            android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+            android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+        )
+        consentMask = mask
+        FileLog.i(TAG, "确认框已挂到 Activity 布局（不用独立窗口）")
+
+        fun closeMask() {
+            runCatching { host.removeView(mask) }
+            if (consentMask === mask) consentMask = null
         }
         btnReject.setOnClickListener {
             ask.respond(false)
             toast("已拒绝本次连接请求")
-            runCatching { if (dlg.isShowing) dlg.dismiss() }
+            closeMask()
         }
         fun agreeNow() {
             consent.onPeerAp = { ssid, pass, ip -> rememberPeerAp(ssid, pass, ip) }
             ask.respond(true)
             toast("已同意，正在建通道")
-            runCatching { if (dlg.isShowing) dlg.dismiss() }
+            closeMask()
             // 起服务、读路由这些别压在 UI 线程上：一步没做完，整块界面就是"点了没反应"。
             Thread { ensureChannel() }.apply { isDaemon = true; start() }
         }
         btnAgree.setOnClickListener { agreeNow() }
-        // 整个框都当"同意"：真机上出现过「拒绝能点、同意点不动」，既然这一步的默认
-        // 期望就是同意，那就别让点击只落在一个 100dp 的小按钮上——点框里任何地方都算。
+        // 整个卡片都当"同意"：真机上出现过「拒绝能点、同意点不动」，既然这一步的默认
+        // 期望就是同意，那就别让点击只落在一个 100dp 的小按钮上——点卡片里任何地方都算。
         box.setOnClickListener { agreeNow() }
         // 请求只有一段寿命（发起方那边等着应答）。到点必须把这个框收掉：
         // 留着它，用户点了"同意"其实是在往一条已经关掉的链路上写，界面上就是一直没反应。
         ask.onExpire = {
-            runCatching { if (dlg.isShowing) dlg.dismiss() }
+            closeMask()
             toast("请求已过期，请重新点「建立连接」")
         }
-        runCatching { dlg.show() }
-            .onFailure {
-                FileLog.w(TAG, "确认框弹不出来：${it.message}")
-                toast("「$name」请求建连，但确认框弹不出来")
-            }
     }
 
     /**
@@ -936,9 +994,16 @@ class HomeActivity : Activity() {
 
         // 平板这边还要把 Wi-Fi 关联撤掉：否则仍挂在一个“没有出口的热点”上，
         // 界面写着未连接、上网却是断的。只在刚才真走过热点链路时做，别去动家里那个 Wi-Fi。
+        //
+        // 必须在后台线程：这是 root 命令，而 RootShell 是一条全局串行的会话。
+        // 以前它在 UI 线程上同步等 —— 正好撞上看护线程的 connect-network（每条最多 4 秒 ×
+        // 3 个候选），主线程一排就是好几秒；超过 5 秒 InputDispatcher 就冻结整条输入流，
+        // 表现就是“一点就没反应，锁屏解锁又好了”。
         if (!settings.isSender && onAp) {
-            runCatching { com.androidshare.home.net.RootShell.exec("cmd wifi disconnect", 10) }
-                .onFailure { FileLog.w(TAG, "断开 Wi-Fi 失败：${it.message}") }
+            Thread({
+                runCatching { com.androidshare.home.net.RootShell.exec("cmd wifi disconnect", 10) }
+                    .onFailure { FileLog.w(TAG, "断开 Wi-Fi 失败：${it.message}") }
+            }, "as-wifi-disc").apply { isDaemon = true; start() }
         }
 
         settings.wantChannel = false

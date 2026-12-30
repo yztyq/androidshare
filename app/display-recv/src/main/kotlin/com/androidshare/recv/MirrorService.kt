@@ -72,6 +72,16 @@ class MirrorService : Service() {
     /** 这次要不要摆浮窗：只建通道时不要，真有画面了再补上。 */
     private var uiWanted = true
 
+    /**
+     * 这条投屏链路是否已经在 [AppState] 里记过一笔引用。
+     *
+     * **必须是引用计数，不能直接写 connected。** 通信共享走 LinkService 那条 7303，
+     * 投屏走这里的 7301，两条各自建、各自断。以前这里 `AppState.connected = false`，
+     * 于是"点 × 关投屏"会把还通着的通信共享一起标成断开 —— 两边界面同时跳"未连接"，
+     * 而实际 7303 一直是活的。AppState 里那套 attachLink/detachLink 就是为这件事写的。
+     */
+    @Volatile private var refHeld = false
+
     private val main = Handler(Looper.getMainLooper())
 
     /** 解码统计的定时任务：出画面后每 2 秒把这 2 秒的进/丢/出打一行，卡顿时能分清是网络还是解码。 */
@@ -588,7 +598,11 @@ class MirrorService : Service() {
     private fun minimize() {
         val shell = root ?: return
         root = null
-        runCatching { wm.removeView(shell) }
+        // removeViewImmediate：同步摘掉 Surface 和输入通道，不走下一帧的异步销毁。
+        // ColorOS 上 removeView 是排队的，窗口的 input channel 还没销毁就又 addView 一枚新的，
+        // 新的那枚会拿不到触摸（点哪儿都没反应）。用 immediate 把这个窗口彻底拆干净再收球。
+        runCatching { wm.removeViewImmediate(shell) }
+            .onFailure { Log.w(TAG, "收进悬浮球时摘窗失败：${it.message}") }
         showBubble()
         Log.i(TAG, "已收进悬浮球")
     }
@@ -677,7 +691,7 @@ class MirrorService : Service() {
     private fun hideBubble() {
         val ball = bubble ?: return
         bubble = null
-        runCatching { wm.removeView(ball) }
+        runCatching { wm.removeViewImmediate(ball) }
     }
 
     // ------------------------------------------------------------ 链路
@@ -722,7 +736,11 @@ class MirrorService : Service() {
         }
 
         override fun onAuthenticated() {
-            AppState.connected = true
+            // 引用计数：通信共享那条也活着时，关投屏不该把 connected 拉低
+            if (!refHeld) {
+                refHeld = true
+                AppState.attachLink()
+            }
             Log.i(TAG, "会话认证通过，通道可用")
             main.post {
                 updateNotification("通道已就绪 · 等手机推画面")
@@ -744,7 +762,12 @@ class MirrorService : Service() {
             // （平板 Wi-Fi 被系统切走再切回来、手机侧重连），马上盖上"正在等待手机接入"
             // 就等于告诉用户"断了"，画面还会闪一下。
             val wasWatching = AppState.mirroring
-            AppState.connected = false
+            // 只减自己这一笔：7303 那条还在时 connected 必须继续为真，
+            // 否则"关投屏"会让两端一起跳成"未连接"（而通信共享其实还通着）。
+            if (refHeld) {
+                refHeld = false
+                AppState.detachLink()
+            }
             AppState.receiving = false
             AppState.mirroring = false
             TunnelBus.sender = null
@@ -847,13 +870,31 @@ class MirrorService : Service() {
         stopDecodeStats()
         val wasWatching = AppState.mirroring || AppState.receiving
         hideBubble()
-        root?.let { runCatching { wm.removeView(it) } }
+        // 同上：关窗也要 immediate。留一个"还在 WMS 里但 View 已经 detach"的窗口，
+        // 它会继续占着输入通道，后续点击全被投给一个没人处理的窗口 —— 就是"点不动"。
+        root?.let { r ->
+            runCatching { wm.removeViewImmediate(r) }
+                .onFailure { Log.w(TAG, "关窗失败：${it.message}") }
+        }
         root = null
         view = null
         surfaceBox = null
         waitingView = null
         waitingText = null
         titleLabel = null
+
+        // 停投屏的信令必须在 server 关掉之前发出去。
+        //
+        // 2026-12-30 真机：平板窗口关了，手机上还挂着"正在发送"、ScreenCaptureService 继续采。
+        // 原因就是这段原来写在 server?.stop() 之后 —— 那时 TunnelBus.sender 里的 server 已经
+        // 是 null，send 一律返回 false，信令永远到不了对端。
+        if (wasWatching) {
+            val seq = (System.currentTimeMillis() and 0xFF).toInt()
+            val sent = runCatching {
+                TunnelBus.sender?.invoke(CshrFrame.DATA, ShareMsg.encodeCast(ShareMsg.OP_CAST_STOP, seq))
+            }.onFailure { Log.w(TAG, "发停投屏信令失败：${it.message}") }.getOrNull() ?: false
+            Log.i(TAG, "已请求手机停止推流：$sent")
+        }
         server?.stop()
         server = null
         // 只清"我在收画面"这一层，绝不 clearLink()：
@@ -862,16 +903,13 @@ class MirrorService : Service() {
         // 掉成"未连接"，而手机那头明明还连着——两端状态就是这么打起来的。
         AppState.receiving = false
         AppState.mirroring = false
-
-        // 告诉手机侧"这轮别推了"。以前这里只是自己收摊：手机上的 ScreenCaptureService
-        // 还在采集编码，用户看到的是"平板窗口都关了，手机状态栏还挂着正在投屏"，
-        // 而且它继续往一个没人听的端口发流，白耗电。
-        if (wasWatching) {
-            val seq = (System.currentTimeMillis() and 0xFF).toInt()
-            runCatching {
-                TunnelBus.sender?.invoke(CshrFrame.DATA, ShareMsg.encodeCast(ShareMsg.OP_CAST_STOP, seq))
-            }.onFailure { Log.w(TAG, "发停投屏信令失败：${it.message}") }
+        // 服务真的收摊时兜一次底：连接可能没走 onClientDisconnected（例如根本没连上），
+        // 引用没还回去就会让 connected 永远为真，界面一直"已连接"。
+        if (refHeld) {
+            refHeld = false
+            AppState.detachLink()
         }
+        // 告诉手机侧"这轮别推了"的动作已经挪到上面（必须在 server 关掉之前发）。
     }
 
     override fun onDestroy() {

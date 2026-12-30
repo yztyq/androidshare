@@ -830,3 +830,39 @@ F6-B1 平板下行通话没声音、F8 网络共享 root、F3 投屏中途重连
 - 4-1 全链路：`PKT_PUSH → 直接接入热点 ASxxxx → wlan0 拿 10.57.86.x → LinkService → 7303 → ALsim 信号 level=2`。
 - 断开：手机点断开 → `已发 BYE` → 平板 `对端请求断开：撤接入` → 链路停、`as_alsim.signal` 删除、状态栏 AL-sim 撤掉。
 - 确认框手指可点（拒绝/同意都验过），过期会自动收框。
+
+
+## 2026-12-30 夜 2：串行 root 锁冻住输入、投屏/通信共享状态串台
+
+**"点不动、锁屏解锁就好"的根因**
+
+| 文件 | 改动 | 性质 |
+| --- | --- | --- |
+| `home/net/RootShell` | 主线程调用不再同步执行：检测到 `Looper.myLooper()==mainLooper` 就把命令丢给 `as-root-io` 单线程，立即返回该命令上次结果 | **真 bug**：UI 线程同步等 root，而看护线程持着同一把锁跑 `connect-network`（每条最多 4 秒 × 3 候选），主线程一排就超 5 秒，InputDispatcher 冻结整条输入流 |
+| `home/net/RootShell` | 只读命令（`cmd wifi status`/`ip neigh`/`ip route`/`dumpsys`/`getprop`/`settings get`）1.5 秒缓存 | 三处轮询抢同一个会话，砍掉重复 su |
+| `home/HomeActivity.disconnectAll` | `cmd wifi disconnect` 移到后台线程 | 原来在 UI 线程同步等 |
+| `home/LinkService.waitForHost` | 轮询 1 秒 → 3 秒（前 60 轮） | 不再和看护线程抢锁 |
+| `home/net/SoftApClient` | 网络建议只在凭据指纹变化时提交 | `refresh` 每 8 秒补起服务 = 每 8 秒重建建议表 |
+
+证据：`kill -3` 主线程栈 `state=S` 停在 `Looper.pollOnce`（不是死循环，是在等锁）；改后 `dumpsys input` 为 `DispatchFrozen=false`、`PendingEvent=<none>`、焦点窗口 `HomeActivity`。
+
+**投屏链路串改通信共享状态**
+
+| 文件 | 改动 | 性质 |
+| --- | --- | --- |
+| `display-recv/MirrorService` | `onAuthenticated`/`onClientDisconnected` 改走 `AppState.attachLink()/detachLink()`，删掉直写 `connected`；补 `refHeld` | **真 bug**：平板关投屏时 7301 一断，把 7303 活链路的"已连接"一起清掉，首页跳"未连接" |
+| `home/HomeActivity` | 对端拒绝时不再 `AppState.connected=false` | 拒绝的是这一次请求，不该判死已存在的链路 |
+
+**平板关投屏、手机还在"正在发送"**
+
+| 文件 | 改动 | 性质 |
+| --- | --- | --- |
+| `display-recv/MirrorService.stopAll` | `OP_CAST_STOP` 挪到 `server?.stop()` **之前**发，并记 `已请求手机停止推流：$sent` | **真 bug**：原来先关 server 再发信令，`TunnelBus.sender` 里 server 已是 null，`send` 恒 false。日志实证：`停止投屏：点了关闭` 到 `连接关闭：服务停止` 只隔 24ms |
+| `display-recv/MirrorService` | 收窗/关窗改 `removeViewImmediate`，失败不再静默 | 防 ColorOS 上窗口残留占着输入通道 |
+
+**真机验收（NX809J + HA2245SK）**
+
+- 关投屏后平板首页保持「通信共享 · 已连接 nubia NX809J」「网络共享 · 已连接」，不再掉"未连接"。
+- 画面跟帧正常：手机按 Home → 手机编码 `0.3→20.2 fps`、平板解码 `0→28.9 fps`；手机静止时两端都是 0 fps 属正常（scrcpy 只在画面变化时编码），**不是卡死**。
+- `dumpsys input`：`DispatchFrozen=false`、`PendingEvent=<none>`、`InboundQueue` 空、焦点 `HomeActivity`。
+- **待验**：关投屏后手机端"正在发送"是否立刻落下（信令顺序修复需再点一次 × 确认）。

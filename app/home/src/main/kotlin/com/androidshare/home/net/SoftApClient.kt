@@ -36,26 +36,28 @@ class SoftApClient : Service() {
 
     private val worker = Executors.newSingleThreadExecutor()
 
-    /** 连续几轮没接上热点。用来判断“对端把热点关了”，见看护循环里的 GIVE_UP_ROUNDS。 */
+    /** 连续几轮没接上热点。用来判断“对端把热点关了”，见看护循环里的 JOIN_FAIL_ROUNDS。 */
     private var failRounds = 0
 
-    /** 连续几次扫描结果里都找不到对端热点。 */
-    private var missing = 0
+    /** 上次提交网络建议用的凭据指纹；一样就不重复提交，见 [onStartCommand]。 */
+    private var lastSuggestSig: String? = null
 
     /**
-     * 对端热点还在不在。
+     * 当前这条 Wi-Fi 是不是本次对接的那个热点。
      *
-     * 这是判断“对端断开了”最快的依据：手机一点断开就 stop-softap，周围再也扫不到那个名字，
-     * 而“连不上”这件事本身要等一段超时才成立。命令失败/输出为空时一律返回 true（当作还在），
-     * 宁可多试一轮，也不要把“扫描被系统挡住”误判成“对端断开了”。
+     * 这是"连着"的唯一判据（用户 2026-12-30 定的口径：**平板没连上这次对接的 Wi-Fi 就是断开**）。
+     * 以前用 `cmd wifi start-scan` 扫不到就判断开，实测会误伤：关个投屏、系统限频一次扫描，
+     * 就被当成"对端把热点关了"，把好好的连接收掉。
      */
-    private fun apInScan(ssid: String): Boolean {
-        sh("cmd wifi start-scan")
-        if (!sleepQuietly(2_500)) return true
-        val out = sh("cmd wifi list-scan-results")
-        if (out.isBlank()) return true
-        return out.contains(ssid)
+    private fun joinedAny(s: AppSettings): Boolean {
+        val cur = currentSsid()
+        if (cur.isBlank()) return false
+        return wanted(s).any { it == cur }
     }
+
+    /** 本次对接的热点名，按优先级（手机报来的现值 → 本地派生）。 */
+    private fun wanted(s: AppSettings): List<String> =
+        creds(s).map { it.ssid }.filter { it.isNotBlank() }
 
     /** 手机端热点名/口令来自它的 pairKey，本机用同一次配对的记录算出同一个。 */
     private val store by lazy { PairStore(this) }
@@ -77,7 +79,18 @@ class SoftApClient : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForeground(NOTIF_ID, NotifHub.build(this, NotifHub.text(false, false)))
         val s = AppSettings(this)
-        suggest(s)
+        // 网络建议只在凭据变化时提交一次。
+        //
+        // 前台 refresh() 每 8 秒会把这个服务再 start 一次（`wantChannel && !connected` 时补一脚），
+        // 而每次 onStartCommand 都 removeNetworkSuggestions + addNetworkSuggestions，等于让
+        // Wi-Fi 子系统反复重建建议表 —— 系统进程那边每 8 秒被拖一次，平板本来内存就紧。
+        // 建议提交一次就够，系统自己会记住；凭据（热点名/口令）换了才需要重来。
+        val sig = creds(s).joinToString("|") { it.ssid + "," + it.pass }
+        if (sig != lastSuggestSig) {
+            lastSuggestSig = sig
+            runCatching { suggest(s) }
+                .onFailure { Log.w(TAG, "提交网络建议失败：${it.message}") }
+        }
         worker.execute {
             // 常驻看护，**连上也不退场**。
             //
@@ -89,64 +102,57 @@ class SoftApClient : Service() {
                 // Wi-Fi 关着的时候 connect-network 一定失败，界面就永远"等待对方连接"。
                 // 实测平板被关过 Wi-Fi（Wifi is disabled），点建立连接毫无反应，只能手动去设置里开。
                 if (!wifiEnabled()) enableWifi()
-                if (!isConnected(s)) {
-                    // 先分清“没连上”和“热点已经没了”：对用户是两件事。
-                    // 而且**先扫再连**能省掉一大截空等：热点都没了还去把三个候选挨个
-                    // connect-network 试一遍，每轮白耗十几秒（实测断开后拖到 40 秒还在连）。
-                    val want = creds(s).firstOrNull()?.ssid.orEmpty()
-                    val gone = want.isNotBlank() && !apInScan(want)
-                    if (gone) {
-                        missing++
-                        Log.w(TAG, "扫描结果里没有 $want（第 $missing 次）")
-                        if (missing >= MISSING_ROUNDS) {
-                            Log.i(TAG, "对端热点已消失，判定对端已断开：停止重连")
-                            missing = 0
-                            // 撤掉“想连”的愿望，前台 refresh 才不会又把这个服务拉起来。
-                            s.wantChannel = false
-                            AppState.apUp = false
-                            runCatching {
-                                startService(
-                                    com.androidshare.home.LinkService.stopIntent(this),
-                                )
-                            }
-                            stopSelf()
-                            return@execute
-                        }
-                    } else {
-                        missing = 0
-                        connect(s)
-                        if (!isConnected(s)) {
-                            failRounds++
-                            Log.w(TAG, "第 $failRounds 轮没连上热点")
-                            // 兜底：扫描这条路也可能失败（系统限频、扫描被关、或输出为空
-                            // 一律当“还在”），那就按“连续几轮都连不上”判，3 轮 ≈ 45 秒。
-                            if (failRounds >= GIVE_UP_ROUNDS && !AppState.connected) {
-                                Log.i(TAG, "连续 $failRounds 轮连不上，判定对端热点已关闭，停止重连")
-                                failRounds = 0
-                                s.wantChannel = false
-                                AppState.apUp = false
-                                runCatching {
-                                    startService(com.androidshare.home.LinkService.stopIntent(this))
-                                }
-                                stopSelf()
-                                return@execute
-                            }
-                        } else {
-                            failRounds = 0
-                            missing = 0
-                        }
-                    }
-                } else {
+                // 判据只有一条：现在还挂不挂在那次对接的热点上。
+                // 7303 通道、投屏这些都不是连接本身 —— 它们断了只该重连，不该把接入收掉。
+                if (joinedAny(s)) {
                     failRounds = 0
-                    missing = 0
+                    if (!AppState.apJoined) {
+                        AppState.apJoined = true
+                        AppState.apUp = true
+                        Log.i(TAG, "已挂在本次热点上：${currentSsid()}")
+                    }
+                    val wait = if (AppState.connected) CONNECTED_MS else RETRY_MS
+                    if (!sleepQuietly(wait)) return@execute
+                    continue
                 }
-                val ip = currentIp()
-                // 每条 `cmd wifi status` 都要 system_server 应答，peak 时段就是给整机添堵。
-                // 已经接上了也还要看：系统随时可能把这个热点换掉，间隔放长到 30 秒即可。
-                val wait = if (ip != null) CONNECTED_MS else RETRY_MS
-                // 状态文案只由 LinkService（真实会话状态）写，这里别去覆盖：
-                // 走家用 Wi-Fi 时本服务查不到热点 IP，一覆盖就会把「已连接」刷回「正在连接手机」。
-                if (!sleepQuietly(wait)) return@execute
+
+                // 没挂上：先试着连回来（可能是系统把 Wi-Fi 切到家里那个路由上了）
+                AppState.apJoined = false
+                connect(s)
+                if (joinedAny(s)) {
+                    failRounds = 0
+                    AppState.apJoined = true
+                    AppState.apUp = true
+                    Log.i(TAG, "重新接上 ${currentSsid()}")
+                    if (!sleepQuietly(CONNECTED_MS)) return@execute
+                    continue
+                }
+
+                val cur = currentSsid()
+                if (cur.isBlank()) {
+                    // 读不到当前 SSID（位置权限被挡、正在切换、扫描被限频）——
+                    // 属于"不知道"，不是"断了"，这一轮不计数。
+                    Log.w(TAG, "读不到当前 SSID，本轮不判定")
+                    if (!sleepQuietly(RETRY_MS)) return@execute
+                    continue
+                }
+                val want = wanted(s).firstOrNull().orEmpty()
+                failRounds++
+                Log.w(TAG, "第 $failRounds 轮没连上 $want（当前 $cur）")
+                if (failRounds >= JOIN_FAIL_ROUNDS) {
+                    Log.i(TAG, "连续 $failRounds 轮没连上 $want，判定对端热点已关，断开")
+                    failRounds = 0
+                    // 撤掉“想连”的愿望，前台 refresh 才不会又把这个服务拉起来。
+                    s.wantChannel = false
+                    AppState.apUp = false
+                    AppState.apJoined = false
+                    runCatching {
+                        startService(com.androidshare.home.LinkService.stopIntent(this))
+                    }
+                    stopSelf()
+                    return@execute
+                }
+                if (!sleepQuietly(RETRY_MS)) return@execute
             }
         }
         return START_STICKY
@@ -186,9 +192,9 @@ class SoftApClient : Service() {
             Log.i(TAG, "connect-network ${c.ssid}（场次 ${c.session}）-> $out")
             if (out.contains("already", ignoreCase = true)) continue
             // 关联 + DHCP 通常 1–5 秒。原来是一律盲等 6 秒再看结果：连得上也要白等
-            // 满 6 秒，连不上还得再等下一个候选的 6 秒。改成 300ms 轮询、8 秒封顶，
-            // 连上的那一刻就往下走。
-            val deadline = System.currentTimeMillis() + 8_000
+            // 满 6 秒，连不上还得再等下一个候选的 6 秒。改成 300ms 轮询、4 秒封顶：
+            // 热点被关掉时，三个候选串起来也不会把"判断开"这一轮拖到一分钟以上。
+            val deadline = System.currentTimeMillis() + 4_000
             while (System.currentTimeMillis() < deadline) {
                 if (isConnectedOn(c.ssid)) {
                     Log.i(TAG, "已接入 ${c.ssid}")
@@ -227,22 +233,6 @@ class SoftApClient : Service() {
      * 这些信息普通权限就能读：Wi-Fi 开关看 WifiManager，连没连上看 connectionInfo 的
      * SSID，本机地址遍历一遍网卡。root 只在真的要 `connect-network` 时用一次。
      */
-    private fun isConnected(s: AppSettings): Boolean {
-        val want = creds(s).map { it.ssid }
-        val ssid = currentSsid()
-        // 链路已经通了就一律认"已连接"，哪怕当前挂的不是热点。
-        //
-        // 实测：平板连在家用路由器上、链路直连手机 192.168.3.108:7303 明明能用，
-        // 这里因为 ssid 不在热点候选里返回 false，看护每 15 秒发一次 connect-network
-        // 把 Wi-Fi 从家用路由器上抢下来，抢一次链路断一次 —— 就是"连着一会又未连接"。
-        if (AppState.connected) return true
-        if (ssid.isNotBlank()) return ssid in want
-        // 读不到（Android 13 起读 SSID 要位置权限，可能被系统挡掉）：只信链路状态。
-        // 链路通了就说明热点是好的，不用再去连一次；没通才值得试。
-        // 这里刻意不看网段：软 AP 的网段是会变的（实测同一台机器从 172.16.242.x
-        // 换到过 10.108.235.x），把网段前缀写死迟早误判。
-        return AppState.connected
-    }
 
     private fun isConnectedOn(ssidWant: String): Boolean = currentSsid() == ssidWant
 
@@ -337,6 +327,9 @@ class SoftApClient : Service() {
 
     override fun onDestroy() {
         worker.shutdownNow()
+        // 服务被收掉（用户断开、对端关热点、进程被杀）就不是"挂着"了，
+        // 别让界面拿一个陈旧的真值继续显示已连接。
+        AppState.apJoined = false
         super.onDestroy()
     }
 
@@ -347,8 +340,8 @@ class SoftApClient : Service() {
         private const val CHANNEL = "androidshare_softap_client"
         private const val NOTIF_ID = NotifHub.ID
 
-        /** 没接上时的重试间隔。 */
-        private const val RETRY_MS = 15_000L
+        /** 没接上时的重试间隔。热点被关掉后靠这个轮次攒够证据，太快会误判。 */
+        private const val RETRY_MS = 8_000L
 
         /** 已经接上之后的看护间隔：系统随时可能把这个热点换成别的 Wi-Fi，30 秒内要能发现。 */
         private const val CONNECTED_MS = 30_000L
@@ -356,10 +349,12 @@ class SoftApClient : Service() {
         /** 单条 root 命令上限，防止 su 卡住把看护线程挂死。 */
         private const val SHELL_TIMEOUT_SEC = 20L
 
-        /** 连续多少轮连不上就判定对端热点已关闭（15 秒一轮 ≈ 45 秒）。 */
-        private const val GIVE_UP_ROUNDS = 3
-
-        /** 连续几次扫描不到对端热点就判“对端已断开”。两次是防一次扫描抖动。 */
-        private const val MISSING_ROUNDS = 2
+        /**
+         * 连续多少轮"没能挂在本次热点上"就判定对端已断开。
+         *
+         * 只看 Wi-Fi 关联：这是用户定的口径，也是唯一不会误伤的判据。一轮最长约
+         * 3 个候选 × 4 秒 + 8 秒间隔 ≈ 20 秒，3 轮 ≈ 40–60 秒判定，宁可慢一点也不乱断。
+         */
+        private const val JOIN_FAIL_ROUNDS = 3
     }
 }
