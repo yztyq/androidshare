@@ -349,6 +349,8 @@ gradle :phone:app:installDebug
 
 这张表是 **HAL 路线**的阶段推进表。P1–P5 在那条路线上均未开始；对应功能目前由应用层方案提供（见「现在到哪了」）。两个分支不冲突，可以并行，但别把"功能能用了"当成"P 阶段过了"。
 
+**档 2（让系统认为本机有基带）的纸面方案已经写出来**：[docs/13-remote-sim.md](docs/13-remote-sim.md) —— 三层分层、虚拟 `IRadio` 必报字段清单（按"真/假/缺"三态标注）、`ConnectionService` 接入 Telecom、通话音频、与 OPPO 通信共享的互斥切换状态机、Magisk 与固化的边界。**仍是设计，未落地。**
+
 **P1 是生死线**：自写 HAL 在那个设备上跑不起来，后面全废，要及早验证。
 
 详见 [docs/04-roadmap.md](docs/04-roadmap.md)。
