@@ -260,8 +260,23 @@
 | 通话下行音频 | 已有（`CallAudioTap` / `CallAudioPlayer`） | 复用 |
 | 通话上行 | 无 | 新增 |
 | 虚拟 IRadio | 无 | 新增（本文主体） |
-| ConnectionService | 无（`PhoneAccounts` 只注册了账号） | 新增 |
+| ConnectionService | **已有**（`ShareConnectionService` 196 行；`PhoneAccounts` 能注册 `CAPABILITY_SIM_SUBSCRIPTION` 账号，拿不到特权时降级 self-managed） | 复用，只补与虚拟 SIM 身份的联动 |
+| 系统通话界面 | **已有**（`ShareInCallService` 62 行 + 自绘 `InCallActivity` 291 行） | 复用 |
 | 互斥切换 | 无 | 新增 |
+
+### 8.1 2027-01-01 复核：真缺口只剩三个
+
+按上面这张表逐项对代码核过一遍，档 1 已经把 Telecom 这条腿走完了——`PhoneAccount`（SIM 可选）、`ConnectionService`、`InCallService`、自带拨号器注入都在跑，"系统拨号器里选「安卓互联」就能拨出"已可用。
+
+所以档 2 剩下的真缺口只有：
+
+1. **通话上行**（对方听见平板说话）——与 HAL 无依赖，可独立先做
+2. **虚拟 IRadio**（让系统认为有 SIM，本文主体）
+3. **互斥切换**（只有做了 2 才需要，且成本是 9 步注销 + 3 条冲突检测）
+
+**顺序上先把 1 做掉**：它是"能不能真的双向通话"的唯一缺口，失败风险也最高（MTK 上给 `VOICE_UPLINK` 注入 PCM 成功率未知），早失败早知道；而且它不需要碰 vendor，出问题只回退 APK。
+
+**2 开工前先做 R1 探针**（只读 + Magisk 级 stub），不要直接进主体：`IRadioConfig` 是单例（§6.4），一旦起不来表现为整条 radio 栈异常，平板可能连电话都打不了。
 
 ## 9. 分阶段验收
 
